@@ -1,0 +1,161 @@
+import { useEffect, useState } from 'react';
+import { Fingerprint, HardDrive, KeyRound, Trash2 } from 'lucide-react';
+import {
+  checkBiometricSupport,
+  clearBiometricEnrollment,
+  enrollBiometricLogin
+} from '../lib/biometrics';
+import { db, requestPersistentStorage } from '../lib/db';
+import { supabase } from '../lib/supabase';
+import type { Profile } from '../types';
+
+export function SecuritySettingsView({ profile }: { profile: Profile }) {
+  const [bioSupport, setBioSupport] = useState<string>('Checking...');
+  const [enrolledLabel, setEnrolledLabel] = useState<string | null>(null);
+  const [persisted, setPersisted] = useState<boolean>(false);
+  const [currentPin, setCurrentPin] = useState('');
+  const [newPin, setNewPin] = useState('');
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    checkBiometricSupport().then((s) => setBioSupport(s.label));
+    db.biometricVault.get('active_biometric').then((v) => {
+      if (v) setEnrolledLabel(v.email_or_label);
+    });
+    requestPersistentStorage().then(setPersisted);
+  }, []);
+
+  const handleEnrollBiometrics = async () => {
+    setErrMsg(null);
+    setStatusMsg(null);
+    try {
+      let refreshToken = 'demo-refresh-token';
+      if (supabase) {
+        const { data } = await supabase.auth.getSession();
+        if (data.session?.refresh_token) {
+          refreshToken = data.session.refresh_token;
+        }
+      }
+      const res = await enrollBiometricLogin(
+        profile.id,
+        profile.email || profile.phone || profile.full_name,
+        profile.role,
+        refreshToken
+      );
+      setEnrolledLabel(profile.email || profile.phone || profile.full_name);
+      setStatusMsg(`Biometric Fingerprint / Face Unlock enrolled (${res.mode}).`);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Enrollment failed');
+    }
+  };
+
+  const handleRemoveBiometrics = async () => {
+    await clearBiometricEnrollment();
+    setEnrolledLabel(null);
+    setStatusMsg('Device biometric enrollment cleared.');
+  };
+
+  const handlePinChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supabase) {
+      setErrMsg('Connect Supabase to change Postgres bcrypt Approver PIN.');
+      return;
+    }
+    setErrMsg(null);
+    setStatusMsg(null);
+    const { error } = await supabase.rpc('change_approver_pin', {
+      p_current_pin: currentPin,
+      p_new_pin: newPin
+    });
+    if (error) {
+      setErrMsg(error.message);
+      return;
+    }
+    setCurrentPin('');
+    setNewPin('');
+    setStatusMsg('6-digit Approver PIN updated successfully.');
+  };
+
+  return (
+    <div className="mx-auto max-w-2xl space-y-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-4">
+        <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+          <Fingerprint className="h-4 w-4 text-brand-700" />
+          Fingerprint & Face Unlock (WebAuthn / Android Biometric)
+        </h3>
+        <p className="mt-1 text-xs text-slate-600">Hardware status: {bioSupport}</p>
+        {enrolledLabel ? (
+          <div className="mt-3 flex items-center justify-between rounded-xl bg-emerald-50 p-3 text-xs text-emerald-900">
+            <span>Enrolled on this device for: <strong>{enrolledLabel}</strong></span>
+            <button
+              type="button"
+              onClick={handleRemoveBiometrics}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 font-semibold text-rose-700"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Remove
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={handleEnrollBiometrics}
+            className="mt-3 rounded-xl bg-brand-700 px-4 py-2 text-xs font-bold text-white"
+          >
+            Enable Fingerprint / Face Login on This Device
+          </button>
+        )}
+      </div>
+
+      {(profile.role === 'super_admin' || profile.role === 'developer') && (
+        <form
+          onSubmit={handlePinChange}
+          className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4"
+        >
+          <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+            <KeyRound className="h-4 w-4 text-brand-700" />
+            Change 6-Digit Approver PIN (Bcrypt in Postgres)
+          </h3>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <input
+              type="password"
+              maxLength={6}
+              value={currentPin}
+              onChange={(e) => setCurrentPin(e.target.value)}
+              placeholder="Current PIN (initial: 123456)"
+              className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
+            />
+            <input
+              type="password"
+              maxLength={6}
+              value={newPin}
+              onChange={(e) => setNewPin(e.target.value)}
+              placeholder="New 6-digit PIN"
+              className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
+            />
+          </div>
+          <button
+            type="submit"
+            className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white"
+          >
+            Update Approver PIN
+          </button>
+        </form>
+      )}
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 text-xs text-slate-700">
+        <div className="flex items-center gap-2 font-bold text-slate-900">
+          <HardDrive className="h-4 w-4 text-brand-700" />
+          Offline IndexedDB Persistent Storage
+        </div>
+        <p className="mt-1">
+          <code>navigator.storage.persist()</code>:{' '}
+          <strong>{persisted ? 'Granted (Protected from browser eviction)' : 'Best-effort'}</strong>
+        </p>
+      </div>
+
+      {statusMsg && <p className="rounded-xl bg-emerald-50 p-3 text-xs font-semibold text-emerald-800">{statusMsg}</p>}
+      {errMsg && <p className="rounded-xl bg-rose-50 p-3 text-xs font-semibold text-rose-700">{errMsg}</p>}
+    </div>
+  );
+}
