@@ -28,9 +28,15 @@ export interface AgreementPdfInput {
   selfieJpegBlob?: Blob;
 }
 
+function toStrictArrayBuffer(buffer: ArrayBuffer | Uint8Array): ArrayBuffer {
+  const view = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const copy = new Uint8Array(new ArrayBuffer(view.byteLength));
+  copy.set(view);
+  return copy.buffer;
+}
+
 export async function sha256Hex(buffer: ArrayBuffer | Uint8Array): Promise<string> {
-  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const digest = await crypto.subtle.digest('SHA-256', toStrictArrayBuffer(buffer));
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
@@ -149,7 +155,8 @@ export async function generateAgreementPdf(
   }
 
   const pdfBytes = await doc.save();
-  const hash = await sha256Hex(pdfBytes);
-  const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
+  const pdfBuffer = toStrictArrayBuffer(pdfBytes);
+  const hash = await sha256Hex(pdfBuffer);
+  const pdfBlob = new Blob([pdfBuffer], { type: 'application/pdf' });
   return { pdfBlob, sha256: hash };
 }

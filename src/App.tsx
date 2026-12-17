@@ -64,10 +64,11 @@ export default function App() {
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
 
-    if (supabase) {
-      supabase.auth.getSession().then(async ({ data }) => {
+    const sb = supabase;
+    if (sb) {
+      sb.auth.getSession().then(async ({ data }) => {
         if (data.session?.user) {
-          const { data: prof } = await supabase
+          const { data: prof } = await sb
             .from('profiles')
             .select('*')
             .eq('id', data.session.user.id)
