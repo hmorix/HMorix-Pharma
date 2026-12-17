@@ -7,13 +7,17 @@ import {
   Link2,
   LogOut,
   MapPin,
+  Menu,
   MessageSquare,
   Shield,
+  Users,
   Wifi,
   WifiOff,
-  Wrench
+  Wrench,
+  X
 } from 'lucide-react';
 import { db, DEFAULT_FSDA_CHECKLIST, requestPersistentStorage } from './lib/db';
+import { registerSameDevice } from './lib/device';
 import { supabase } from './lib/supabase';
 import { processSyncQueue } from './lib/syncEngine';
 import { t, type Lang } from './i18n/translations';
@@ -26,7 +30,8 @@ import { TicketsAndPortalView } from './components/TicketsAndPortalView';
 import { LinkedAccountsView } from './components/LinkedAccountsView';
 import { FsdaAdminView } from './components/FsdaAdminView';
 import { SecuritySettingsView } from './components/SecuritySettingsView';
-import type { Profile, UserRole } from './types';
+import { UsersAdminView } from './components/UsersAdminView';
+import type { Profile } from './types';
 
 type TabKey =
   | 'register'
@@ -36,12 +41,15 @@ type TabKey =
   | 'tickets'
   | 'accounts'
   | 'fsda'
+  | 'team'
   | 'security';
 
 export default function App() {
   const [lang, setLang] = useState<Lang>('en');
   const [profile, setProfile] = useState<Profile | null>(null);
+  const [authBooting, setAuthBooting] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<TabKey>('register');
+  const [moreSheetOpen, setMoreSheetOpen] = useState<boolean>(false);
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -66,20 +74,27 @@ export default function App() {
 
     const sb = supabase;
     if (sb) {
-      sb.auth.getSession().then(async ({ data }) => {
-        if (data.session?.user) {
-          const { data: prof } = await sb
-            .from('profiles')
-            .select('*')
-            .eq('id', data.session.user.id)
-            .maybeSingle();
-          if (prof) {
-            const p = prof as Profile;
-            setProfile(p);
-            if (p.role === 'client') setActiveTab('tickets');
+      sb.auth
+        .getSession()
+        .then(async ({ data }) => {
+          if (data.session?.user) {
+            const { data: prof } = await sb
+              .from('profiles')
+              .select('*')
+              .eq('id', data.session.user.id)
+              .maybeSingle();
+            if (prof) {
+              const p = prof as Profile;
+              setProfile(p);
+              await registerSameDevice(p.id, p.biometric_enabled);
+              if (p.role === 'client') setActiveTab('tickets');
+              else if (p.role === 'developer') setActiveTab('pipeline');
+            }
           }
-        }
-      });
+        })
+        .finally(() => setAuthBooting(false));
+    } else {
+      setAuthBooting(false);
     }
 
     return () => {
@@ -88,26 +103,22 @@ export default function App() {
     };
   }, []);
 
-  // Sync FSDA checklist from Supabase when online
   useEffect(() => {
-    if (!supabase || !isOnline || !profile) return;
-    supabase
-      .from('fsda_checklist_items')
+    const sb = supabase;
+    if (!sb || !isOnline || !profile) return;
+    sb.from('fsda_checklist_items')
       .select('*')
       .order('sort_order', { ascending: true })
       .then(({ data }) => {
-        if (data && data.length > 0) {
-          db.fsdaChecklist.bulkPut(data);
-        }
+        if (data && data.length > 0) db.fsdaChecklist.bulkPut(data);
       });
   }, [isOnline, profile?.id]);
 
-  // Auto-sync when back online
   useEffect(() => {
     if (!isOnline || !autoSync || !profile || !supabase || pendingCount === 0) return;
     processSyncQueue(profile.id).then((res) => {
       if (res.clientsSynced > 0 || res.filesSynced > 0) {
-        setSyncBanner(`Auto-synced ${res.clientsSynced} client(s) & ${res.filesSynced} file(s).`);
+        setSyncBanner(`Auto-synced ${res.clientsSynced} store(s) & ${res.filesSynced} file(s).`);
         setTimeout(() => setSyncBanner(null), 4000);
       }
     });
@@ -118,90 +129,86 @@ export default function App() {
     await db.settings.put({ key: 'auto_sync', value: String(val) });
   };
 
-  const handleDemoLogin = (role: UserRole) => {
-    const names: Record<UserRole, string> = {
-      super_admin: 'HMorix Owner (Demo)',
-      field_agent: 'UP Field Agent 01',
-      developer: 'HMorix Dev 01',
-      client: 'Shri Ram Medical (Client)'
-    };
-    const demoProfile: Profile = {
-      id: `00000000-0000-0000-0000-00000000000${
-        role === 'super_admin' ? '1' : role === 'field_agent' ? '2' : role === 'developer' ? '3' : '4'
-      }`,
-      role,
-      full_name: names[role],
-      agent_code: role === 'field_agent' ? 'AGT-UP01' : 'ADM-01',
-      biometric_enabled: false
-    };
-    setProfile(demoProfile);
-    setActiveTab(role === 'client' ? 'tickets' : role === 'developer' ? 'pipeline' : 'register');
-  };
-
   const handleSignOut = async () => {
+    setMoreSheetOpen(false);
     if (supabase) await supabase.auth.signOut();
     setProfile(null);
   };
+
+  if (authBooting) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-brand-900 text-white">
+        <img src="/icons/icon.svg" alt="HMorix Pharma" className="h-16 w-16 animate-pulse rounded-2xl" />
+        <p className="mt-3 text-sm font-semibold text-brand-100">Loading HMorix Pharma...</p>
+      </div>
+    );
+  }
 
   if (!profile) {
     return (
       <LoginView
         lang={lang}
         onToggleLang={() => setLang((l) => (l === 'en' ? 'hi' : 'en'))}
-        onDemoLogin={handleDemoLogin}
         onAuthenticated={(prof) => {
           setProfile(prof);
-          setActiveTab(prof.role === 'client' ? 'tickets' : 'register');
+          setActiveTab(
+            prof.role === 'client' ? 'tickets' : prof.role === 'developer' ? 'pipeline' : 'register'
+          );
         }}
       />
     );
   }
 
   const isClient = profile.role === 'client';
-  const navItems: Array<{ key: TabKey; label: string; icon: typeof FilePlus2; show: boolean }> = [
-    { key: 'register', label: t(lang, 'navRegister'), icon: FilePlus2, show: !isClient },
-    { key: 'clients', label: t(lang, 'navClients'), icon: MapPin, show: !isClient },
-    {
-      key: 'sync',
-      label: `${t(lang, 'navSync')}${pendingCount > 0 ? ` (${pendingCount})` : ''}`,
-      icon: CloudUpload,
-      show: !isClient
-    },
-    {
-      key: 'pipeline',
-      label: t(lang, 'navPipeline'),
-      icon: Wrench,
-      show: profile.role === 'super_admin' || profile.role === 'developer'
-    },
-    {
-      key: 'tickets',
-      label: isClient ? t(lang, 'navPortal') : t(lang, 'navTickets'),
-      icon: MessageSquare,
-      show: true
-    },
+
+  const primaryBottomTabs: Array<{
+    key: TabKey;
+    label: string;
+    icon: typeof FilePlus2;
+    badge?: number;
+  }> = isClient
+    ? [
+        { key: 'tickets', label: t(lang, 'navPortal'), icon: MessageSquare },
+        { key: 'security', label: t(lang, 'navSettings'), icon: Shield }
+      ]
+    : [
+        { key: 'register', label: t(lang, 'navRegister'), icon: FilePlus2 },
+        { key: 'clients', label: t(lang, 'navClients'), icon: MapPin },
+        { key: 'sync', label: t(lang, 'navSync'), icon: CloudUpload, badge: pendingCount },
+        profile.role === 'super_admin' || profile.role === 'developer'
+          ? { key: 'pipeline', label: t(lang, 'navPipeline'), icon: Wrench }
+          : { key: 'tickets', label: t(lang, 'navTickets'), icon: MessageSquare }
+      ];
+
+  const drawerItems: Array<{ key: TabKey; label: string; icon: typeof FilePlus2; show: boolean }> = [
+    { key: 'tickets', label: t(lang, 'navTickets'), icon: MessageSquare, show: !isClient },
     { key: 'accounts', label: t(lang, 'navAccounts'), icon: Link2, show: !isClient },
-    {
-      key: 'fsda',
-      label: t(lang, 'navFsdaAdmin'),
-      icon: ClipboardCheck,
-      show: profile.role === 'super_admin'
-    },
+    { key: 'fsda', label: t(lang, 'navFsdaAdmin'), icon: ClipboardCheck, show: profile.role === 'super_admin' },
+    { key: 'team', label: t(lang, 'navTeam'), icon: Users, show: profile.role === 'super_admin' },
     { key: 'security', label: t(lang, 'navSettings'), icon: Shield, show: true }
   ];
 
+  const selectTab = (key: TabKey) => {
+    setActiveTab(key);
+    setMoreSheetOpen(false);
+  };
+
   return (
-    <div className="min-h-screen bg-slate-100 pb-20">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-40 border-b border-brand-800 bg-brand-900 text-white shadow-sm">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 px-4 py-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="text-base font-bold tracking-tight">{t(lang, 'appTitle')}</span>
-              <span className="rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-semibold uppercase">
-                {profile.role.replace('_', ' ')}
-              </span>
+    <div className="min-h-screen bg-slate-100 pb-24">
+      {/* Android Material Top App Bar */}
+      <header className="sticky top-0 z-40 bg-brand-900 text-white shadow-md">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 px-4 py-3">
+          <div className="flex items-center gap-2.5">
+            <img src="/icons/icon.svg" alt="Logo" className="h-9 w-9 rounded-xl shadow-sm" />
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-base font-bold tracking-tight">{t(lang, 'appTitle')}</span>
+                <span className="rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-bold uppercase">
+                  {profile.role.replace('_', ' ')}
+                </span>
+              </div>
+              <p className="text-[11px] text-brand-100">{profile.full_name}</p>
             </div>
-            <p className="text-[11px] text-brand-100">{profile.full_name}</p>
           </div>
 
           <div className="flex items-center gap-2">
@@ -216,59 +223,24 @@ export default function App() {
             <button
               type="button"
               onClick={() => setLang((l) => (l === 'en' ? 'hi' : 'en'))}
-              className="rounded-lg border border-white/25 px-2.5 py-1 text-xs font-semibold"
+              className="rounded-full border border-white/25 px-2.5 py-1 text-xs font-semibold active:scale-95"
             >
               {lang === 'en' ? 'हिंदी' : 'EN'}
             </button>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="rounded-lg bg-white/10 p-1.5 hover:bg-white/20"
-              title={t(lang, 'signOut')}
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
           </div>
         </div>
-
-        {/* Navigation Strip */}
-        <nav className="mx-auto flex max-w-6xl gap-1 overflow-x-auto px-3 pb-2">
-          {navItems
-            .filter((i) => i.show)
-            .map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => setActiveTab(item.key)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-                    activeTab === item.key
-                      ? 'bg-white text-brand-900 shadow-sm'
-                      : 'text-brand-100 hover:bg-white/10'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {item.label}
-                </button>
-              );
-            })}
-        </nav>
       </header>
 
-      <main className="mx-auto max-w-6xl px-3 py-4 sm:px-4">
+      {/* Main Content Area */}
+      <main className="mx-auto max-w-5xl px-3 py-4 sm:px-4">
         {syncBanner && (
-          <div className="mb-3 rounded-xl border border-emerald-300 bg-emerald-50 p-2.5 text-xs font-semibold text-emerald-900">
+          <div className="mb-3 rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900 shadow-sm">
             {syncBanner}
           </div>
         )}
 
         {activeTab === 'register' && (
-          <RegistrationWizard
-            lang={lang}
-            profile={profile}
-            onRegistered={() => {}}
-          />
+          <RegistrationWizard lang={lang} profile={profile} onRegistered={() => {}} />
         )}
         {activeTab === 'clients' && <ClientsAndMapView lang={lang} profile={profile} />}
         {activeTab === 'sync' && (
@@ -286,8 +258,119 @@ export default function App() {
         {activeTab === 'tickets' && <TicketsAndPortalView profile={profile} isOnline={isOnline} />}
         {activeTab === 'accounts' && <LinkedAccountsView profile={profile} isOnline={isOnline} />}
         {activeTab === 'fsda' && <FsdaAdminView isOnline={isOnline} />}
+        {activeTab === 'team' && <UsersAdminView isOnline={isOnline} />}
         {activeTab === 'security' && <SecuritySettingsView profile={profile} />}
       </main>
+
+      {/* Android Material 3 Bottom Navigation Bar */}
+      <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-md shadow-[0_-4px_20px_rgba(15,23,42,0.08)]">
+        <div
+          className={`mx-auto grid max-w-3xl ${
+            isClient ? 'grid-cols-3' : 'grid-cols-5'
+          } px-1 py-1.5`}
+        >
+          {primaryBottomTabs.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => selectTab(item.key)}
+                className="relative flex flex-col items-center justify-center gap-0.5 py-1 text-[11px] font-semibold active:scale-95"
+              >
+                <div
+                  className={`relative flex h-8 w-14 items-center justify-center rounded-full transition ${
+                    active ? 'bg-brand-100 text-brand-900' : 'text-slate-600'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  {item.badge !== undefined && item.badge > 0 && (
+                    <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-600 px-1 text-[10px] font-bold text-white">
+                      {item.badge}
+                    </span>
+                  )}
+                </div>
+                <span className={active ? 'text-brand-900' : 'text-slate-600'}>{item.label}</span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => setMoreSheetOpen(true)}
+            className="flex flex-col items-center justify-center gap-0.5 py-1 text-[11px] font-semibold text-slate-600 active:scale-95"
+          >
+            <div className="flex h-8 w-14 items-center justify-center rounded-full">
+              <Menu className="h-4 w-4" />
+            </div>
+            <span>{t(lang, 'navMore')}</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Android Material Bottom Sheet Drawer */}
+      {moreSheetOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[1px]"
+          onClick={() => setMoreSheetOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-t-3xl bg-white p-5 pb-8 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto mb-3 h-1.5 w-12 rounded-full bg-slate-300" />
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">{profile.full_name}</h3>
+                <p className="text-xs text-slate-500">
+                  {profile.email || profile.phone} • {profile.role.replace('_', ' ')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMoreSheetOpen(false)}
+                className="rounded-full bg-slate-100 p-2 text-slate-600"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {drawerItems
+                .filter((i) => i.show)
+                .map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.key;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => selectTab(item.key)}
+                      className={`flex w-full items-center gap-3 rounded-2xl px-4 py-3 text-left text-sm font-semibold transition ${
+                        active
+                          ? 'bg-brand-50 text-brand-900'
+                          : 'text-slate-800 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4 text-brand-700" />
+                      {item.label}
+                    </button>
+                  );
+                })}
+
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="mt-2 flex w-full items-center gap-3 rounded-2xl bg-rose-50 px-4 py-3 text-left text-sm font-bold text-rose-700"
+              >
+                <LogOut className="h-4 w-4" />
+                {t(lang, 'signOut')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

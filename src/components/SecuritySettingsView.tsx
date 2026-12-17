@@ -1,18 +1,30 @@
 import { useEffect, useState } from 'react';
-import { Fingerprint, HardDrive, KeyRound, Trash2 } from 'lucide-react';
+import { Fingerprint, HardDrive, KeyRound, Smartphone, Trash2 } from 'lucide-react';
 import {
   checkBiometricSupport,
   clearBiometricEnrollment,
   enrollBiometricLogin
 } from '../lib/biometrics';
 import { db, requestPersistentStorage } from '../lib/db';
+import { getOrCreateDeviceId } from '../lib/device';
 import { supabase } from '../lib/supabase';
 import type { Profile } from '../types';
+
+interface TrustedDeviceRow {
+  id: string;
+  device_uuid: string;
+  device_name: string;
+  platform: string;
+  biometric_bound: boolean;
+  last_seen_at: string;
+}
 
 export function SecuritySettingsView({ profile }: { profile: Profile }) {
   const [bioSupport, setBioSupport] = useState<string>('Checking...');
   const [enrolledLabel, setEnrolledLabel] = useState<string | null>(null);
   const [persisted, setPersisted] = useState<boolean>(false);
+  const [currentDeviceId, setCurrentDeviceId] = useState<string>('');
+  const [devices, setDevices] = useState<TrustedDeviceRow[]>([]);
   const [currentPin, setCurrentPin] = useState('');
   const [newPin, setNewPin] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -24,18 +36,29 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
       if (v) setEnrolledLabel(v.email_or_label);
     });
     requestPersistentStorage().then(setPersisted);
-  }, []);
+    getOrCreateDeviceId().then(setCurrentDeviceId);
+
+    if (supabase) {
+      supabase
+        .from('trusted_devices')
+        .select('id, device_uuid, device_name, platform, biometric_bound, last_seen_at')
+        .eq('user_id', profile.id)
+        .order('last_seen_at', { ascending: false })
+        .then(({ data }) => {
+          if (data) setDevices(data as TrustedDeviceRow[]);
+        });
+    }
+  }, [profile.id]);
 
   const handleEnrollBiometrics = async () => {
     setErrMsg(null);
     setStatusMsg(null);
     try {
-      let refreshToken = 'demo-refresh-token';
-      if (supabase) {
-        const { data } = await supabase.auth.getSession();
-        if (data.session?.refresh_token) {
-          refreshToken = data.session.refresh_token;
-        }
+      if (!supabase) throw new Error('Supabase session required');
+      const { data } = await supabase.auth.getSession();
+      const refreshToken = data.session?.refresh_token;
+      if (!refreshToken) {
+        throw new Error('Active session token missing. Please sign in again first.');
       }
       const res = await enrollBiometricLogin(
         profile.id,
@@ -44,7 +67,7 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
         refreshToken
       );
       setEnrolledLabel(profile.email || profile.phone || profile.full_name);
-      setStatusMsg(`Biometric Fingerprint / Face Unlock enrolled (${res.mode}).`);
+      setStatusMsg(`Biometric Fingerprint / Face Unlock bound to this device (${res.mode}).`);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Enrollment failed');
     }
@@ -58,10 +81,7 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
 
   const handlePinChange = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!supabase) {
-      setErrMsg('Connect Supabase to change Postgres bcrypt Approver PIN.');
-      return;
-    }
+    if (!supabase) return;
     setErrMsg(null);
     setStatusMsg(null);
     const { error } = await supabase.rpc('change_approver_pin', {
@@ -79,15 +99,17 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
 
   return (
     <div className="mx-auto max-w-2xl space-y-4">
-      <div className="rounded-2xl border border-slate-200 bg-white p-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
         <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
           <Fingerprint className="h-4 w-4 text-brand-700" />
-          Fingerprint & Face Unlock (WebAuthn / Android Biometric)
+          Same-Device Fingerprint & Face Unlock
         </h3>
         <p className="mt-1 text-xs text-slate-600">Hardware status: {bioSupport}</p>
         {enrolledLabel ? (
           <div className="mt-3 flex items-center justify-between rounded-xl bg-emerald-50 p-3 text-xs text-emerald-900">
-            <span>Enrolled on this device for: <strong>{enrolledLabel}</strong></span>
+            <span>
+              Bound on this device for: <strong>{enrolledLabel}</strong>
+            </span>
             <button
               type="button"
               onClick={handleRemoveBiometrics}
@@ -100,17 +122,59 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
           <button
             type="button"
             onClick={handleEnrollBiometrics}
-            className="mt-3 rounded-xl bg-brand-700 px-4 py-2 text-xs font-bold text-white"
+            className="mt-3 rounded-xl bg-brand-700 px-4 py-2.5 text-xs font-bold text-white"
           >
             Enable Fingerprint / Face Login on This Device
           </button>
         )}
       </div>
 
+      {/* Trusted Devices */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+        <h3 className="mb-2 flex items-center gap-2 text-sm font-bold text-slate-900">
+          <Smartphone className="h-4 w-4 text-brand-700" />
+          Registered Devices
+        </h3>
+        <div className="space-y-2 text-xs">
+          {devices.map((d) => (
+            <div
+              key={d.id}
+              className="flex items-center justify-between rounded-xl border border-slate-200 p-2.5"
+            >
+              <div>
+                <div className="font-semibold text-slate-900">
+                  {d.device_name}{' '}
+                  {d.device_uuid === currentDeviceId && (
+                    <span className="ml-1 rounded-full bg-brand-100 px-2 py-0.5 text-[10px] font-bold text-brand-800">
+                      This Device
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Last active: {new Date(d.last_seen_at).toLocaleString('en-IN')}
+                </div>
+              </div>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                  d.biometric_bound
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {d.biometric_bound ? 'Biometric Bound' : 'Password/OTP'}
+              </span>
+            </div>
+          ))}
+          {devices.length === 0 && (
+            <p className="text-slate-500">Current Device ID: {currentDeviceId.slice(0, 12)}...</p>
+          )}
+        </div>
+      </div>
+
       {(profile.role === 'super_admin' || profile.role === 'developer') && (
         <form
           onSubmit={handlePinChange}
-          className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4"
+          className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
         >
           <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
             <KeyRound className="h-4 w-4 text-brand-700" />
@@ -143,7 +207,7 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
         </form>
       )}
 
-      <div className="rounded-2xl border border-slate-200 bg-white p-4 text-xs text-slate-700">
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 text-xs text-slate-700 shadow-sm">
         <div className="flex items-center gap-2 font-bold text-slate-900">
           <HardDrive className="h-4 w-4 text-brand-700" />
           Offline IndexedDB Persistent Storage

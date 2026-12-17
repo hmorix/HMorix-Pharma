@@ -1,5 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { db } from './db';
+import { registerSameDevice } from './device';
 import { supabase } from './supabase';
 
 function toBase64(bytes: ArrayBuffer | Uint8Array): string {
@@ -160,6 +161,7 @@ export async function enrollBiometricLogin(
       { onConflict: 'credential_id' }
     );
     await supabase.from('profiles').update({ biometric_enabled: true }).eq('id', userId);
+    await registerSameDevice(userId, true);
   }
 
   return { credentialId, mode: support.mode };

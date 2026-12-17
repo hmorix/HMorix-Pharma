@@ -1,32 +1,46 @@
 import { useEffect, useState } from 'react';
-import { Fingerprint, KeyRound, Mail, ScanFace, ShieldCheck, Smartphone } from 'lucide-react';
-import { supabase, isSupabaseConfigured, phoneToAuthEmail } from '../lib/supabase';
-import { authenticateWithBiometrics, checkBiometricSupport } from '../lib/biometrics';
+import {
+  CheckCircle2,
+  Fingerprint,
+  KeyRound,
+  Mail,
+  ScanFace,
+  ShieldCheck,
+  Smartphone,
+  UserPlus
+} from 'lucide-react';
+import { supabase, phoneToAuthEmail } from '../lib/supabase';
+import {
+  authenticateWithBiometrics,
+  checkBiometricSupport,
+  enrollBiometricLogin
+} from '../lib/biometrics';
 import { db } from '../lib/db';
+import { getDeviceFriendlyLabel, registerSameDevice } from '../lib/device';
 import { LiveCameraCapture } from './LiveCameraCapture';
 import { t, type Lang } from '../i18n/translations';
-import type { Profile, UserRole } from '../types';
+import type { Profile } from '../types';
 
 interface LoginViewProps {
   lang: Lang;
   onToggleLang: () => void;
-  onDemoLogin: (role: UserRole) => void;
   onAuthenticated: (profile: Profile) => void;
 }
 
 export function LoginView({
   lang,
   onToggleLang,
-  onDemoLogin,
   onAuthenticated
 }: LoginViewProps) {
-  const [tab, setTab] = useState<'email' | 'phone' | 'biometric'>('email');
-  const [email, setEmail] = useState('');
-  const [otpCode, setOtpCode] = useState('');
-  const [otpSent, setOtpSent] = useState(false);
+  const [mode, setMode] = useState<'signin' | 'signup' | 'otp' | 'biometric'>('signin');
+  const [idType, setIdType] = useState<'email' | 'phone'>('email');
 
+  const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
 
   const [requireLiveFace, setRequireLiveFace] = useState(false);
   const [faceVerified, setFaceVerified] = useState(false);
@@ -34,6 +48,11 @@ export function LoginView({
 
   const [bioAvailable, setBioAvailable] = useState(false);
   const [bioEnrolledLabel, setBioEnrolledLabel] = useState<string | null>(null);
+  const [pendingBind, setPendingBind] = useState<{
+    profile: Profile;
+    refreshToken: string;
+  } | null>(null);
+
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -41,12 +60,15 @@ export function LoginView({
   useEffect(() => {
     checkBiometricSupport().then((s) => setBioAvailable(s.available));
     db.biometricVault.get('active_biometric').then((v) => {
-      if (v) setBioEnrolledLabel(v.email_or_label);
+      if (v) {
+        setBioEnrolledLabel(v.email_or_label);
+        setMode('biometric');
+      }
     });
   }, []);
 
-  const loadOrCreateProfile = async (uid: string, userEmail?: string | null): Promise<Profile> => {
-    if (!supabase) throw new Error('Supabase not configured');
+  const fetchProfile = async (uid: string, userEmail?: string | null): Promise<Profile> => {
+    if (!supabase) throw new Error('Supabase configuration missing in environment');
     const { data, error: fetchErr } = await supabase
       .from('profiles')
       .select('*')
@@ -56,21 +78,125 @@ export function LoginView({
     if (fetchErr) throw new Error(fetchErr.message);
     if (data) return data as Profile;
 
-    const newProfile: Profile = {
+    const fallback: Profile = {
       id: uid,
       role: 'client',
-      full_name: userEmail?.split('@')[0] || 'Pharmacy Owner',
+      full_name: userEmail?.split('@')[0] || 'User',
       email: userEmail || null,
       biometric_enabled: false
     };
-    await supabase.from('profiles').insert(newProfile);
-    return newProfile;
+    await supabase.from('profiles').upsert(fallback);
+    return fallback;
+  };
+
+  const finishAuthSession = async (
+    uid: string,
+    userEmail?: string | null,
+    refreshToken?: string
+  ) => {
+    const profile = await fetchProfile(uid, userEmail);
+    await registerSameDevice(uid, Boolean(bioEnrolledLabel));
+
+    const existingBio = await db.biometricVault.get('active_biometric');
+    if (bioAvailable && !existingBio && refreshToken) {
+      setPendingBind({ profile, refreshToken });
+      return;
+    }
+    onAuthenticated(profile);
+  };
+
+  const handlePasswordSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supabase) {
+      setError('Supabase environment variables are not configured.');
+      return;
+    }
+    if (requireLiveFace && !faceVerified) {
+      setError('Please complete Live Face Verification before signing in.');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const authEmail = idType === 'phone' ? phoneToAuthEmail(phone) : email.trim();
+      const { data, error: signErr } = await supabase.auth.signInWithPassword({
+        email: authEmail,
+        password
+      });
+      if (signErr) throw signErr;
+      if (data.user) {
+        await finishAuthSession(
+          data.user.id,
+          data.user.email,
+          data.session?.refresh_token
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Sign in failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSignUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supabase) {
+      setError('Supabase environment variables are not configured.');
+      return;
+    }
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters.');
+      return;
+    }
+    if (requireLiveFace && !faceVerified) {
+      setError('Please verify your face with the camera before creating account.');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const cleanPhone = phone.replace(/\D/g, '').slice(-10);
+      const authEmail = email.trim() || (cleanPhone ? phoneToAuthEmail(cleanPhone) : '');
+      if (!authEmail) throw new Error('Enter a valid Email or 10-digit Mobile Number');
+
+      const { data, error: upErr } = await supabase.auth.signUp({
+        email: authEmail,
+        password,
+        options: {
+          emailRedirectTo: window.location.origin,
+          data: {
+            full_name: fullName.trim(),
+            phone: cleanPhone || null
+          }
+        }
+      });
+      if (upErr) throw upErr;
+
+      if (data.session && data.user) {
+        await finishAuthSession(
+          data.user.id,
+          data.user.email,
+          data.session.refresh_token
+        );
+      } else {
+        setMessage(
+          'Account created! Check your email for the verification link/OTP, then sign in on this device.'
+        );
+        setMode('signin');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Sign up failed');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleSendOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!supabase) {
-      setError('Supabase credentials not set yet. Use Demo Mode below or configure .env');
+      setError('Supabase environment variables are not configured.');
       return;
     }
     setLoading(true);
@@ -79,9 +205,7 @@ export function LoginView({
     try {
       const { error: otpErr } = await supabase.auth.signInWithOtp({
         email: email.trim(),
-        options: {
-          emailRedirectTo: window.location.origin
-        }
+        options: { emailRedirectTo: window.location.origin }
       });
       if (otpErr) throw otpErr;
       setOtpSent(true);
@@ -110,8 +234,11 @@ export function LoginView({
       });
       if (verErr) throw verErr;
       if (data.user) {
-        const profile = await loadOrCreateProfile(data.user.id, data.user.email);
-        onAuthenticated(profile);
+        await finishAuthSession(
+          data.user.id,
+          data.user.email,
+          data.session?.refresh_token
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid OTP');
@@ -120,55 +247,26 @@ export function LoginView({
     }
   };
 
-  const handlePhoneLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!supabase) {
-      setError('Supabase credentials not set yet. Use Demo Mode below or configure .env');
-      return;
-    }
-    if (requireLiveFace && !faceVerified) {
-      setError('Please complete Live Face Verification before signing in.');
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      const mappedEmail = phoneToAuthEmail(phone);
-      const { data, error: signErr } = await supabase.auth.signInWithPassword({
-        email: mappedEmail,
-        password
-      });
-      if (signErr) throw signErr;
-      if (data.user) {
-        const profile = await loadOrCreateProfile(data.user.id, data.user.email);
-        onAuthenticated(profile);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid phone or password');
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const handleBiometricSignIn = async () => {
+    if (!supabase) {
+      setError('Supabase environment variables are not configured.');
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
       const unlocked = await authenticateWithBiometrics();
-      if (unlocked.refreshToken === 'demo-refresh-token') {
-        onDemoLogin((unlocked.role as UserRole) || 'field_agent');
-        return;
-      }
-      if (!supabase) {
-        throw new Error('Supabase offline/unconfigured; only demo biometric unlock available.');
-      }
       const { data, error: refErr } = await supabase.auth.refreshSession({
         refresh_token: unlocked.refreshToken
       });
       if (refErr || !data.user) {
-        throw new Error(refErr?.message || 'Session expired. Sign in once with OTP/Password and re-enable biometrics.');
+        throw new Error(
+          refErr?.message ||
+            'Session expired on server. Sign in once with Password/OTP and re-bind this device.'
+        );
       }
-      const profile = await loadOrCreateProfile(data.user.id, data.user.email);
+      const profile = await fetchProfile(data.user.id, data.user.email);
+      await registerSameDevice(data.user.id, true);
       onAuthenticated(profile);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Biometric authentication failed');
@@ -177,67 +275,140 @@ export function LoginView({
     }
   };
 
+  const handleBindSameDevice = async () => {
+    if (!pendingBind) return;
+    setLoading(true);
+    setError(null);
+    try {
+      await enrollBiometricLogin(
+        pendingBind.profile.id,
+        pendingBind.profile.email || pendingBind.profile.phone || pendingBind.profile.full_name,
+        pendingBind.profile.role,
+        pendingBind.refreshToken
+      );
+      onAuthenticated(pendingBind.profile);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Biometric enrollment failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (pendingBind) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4">
+        <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-xl">
+          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-brand-100 text-brand-700">
+            <Fingerprint className="h-9 w-9" />
+          </div>
+          <h2 className="mt-4 text-center text-lg font-bold text-slate-900">
+            {t(lang, 'sameDeviceBind')}
+          </h2>
+          <p className="mt-1 text-center text-xs text-slate-600">
+            Device: <strong>{getDeviceFriendlyLabel()}</strong>. Bind your Fingerprint or Face Unlock
+            now so you can sign in with 1 tap next time on this phone.
+          </p>
+          {error && (
+            <p className="mt-3 rounded-xl bg-rose-50 p-2.5 text-xs font-medium text-rose-700">
+              {error}
+            </p>
+          )}
+          <div className="mt-5 space-y-2">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={handleBindSameDevice}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-sm active:scale-[0.99]"
+            >
+              <CheckCircle2 className="h-4 w-4" />
+              Enable Fingerprint / Face Unlock
+            </button>
+            <button
+              type="button"
+              onClick={() => onAuthenticated(pendingBind.profile)}
+              className="w-full rounded-2xl py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100"
+            >
+              Skip for now
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-gradient-to-b from-brand-900 via-brand-800 to-slate-900 px-4 py-8 text-slate-900">
+    <div className="min-h-screen bg-gradient-to-b from-brand-900 via-brand-800 to-slate-900 px-4 py-6 text-slate-900">
       <div className="mx-auto max-w-md">
-        <div className="mb-4 flex items-center justify-between text-white">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight">{t(lang, 'appTitle')}</h1>
-            <p className="text-xs text-brand-100">{t(lang, 'appSubtitle')}</p>
+        {/* Android-style App Header */}
+        <div className="mb-5 flex items-center justify-between text-white">
+          <div className="flex items-center gap-3">
+            <img
+              src="/icons/icon.svg"
+              alt="HMorix Pharma"
+              className="h-11 w-11 rounded-2xl shadow-md"
+            />
+            <div>
+              <h1 className="text-xl font-bold tracking-tight">{t(lang, 'appTitle')}</h1>
+              <p className="text-[11px] text-brand-100">{t(lang, 'appSubtitle')}</p>
+            </div>
           </div>
           <button
             type="button"
             onClick={onToggleLang}
-            className="rounded-lg border border-white/30 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white"
+            className="rounded-full border border-white/30 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white active:scale-95"
           >
-            {lang === 'en' ? 'हिंदी' : 'English'}
+            {lang === 'en' ? 'हिंदी' : 'EN'}
           </button>
         </div>
 
-        <div className="rounded-2xl bg-white p-5 shadow-xl">
-          <h2 className="mb-4 text-lg font-bold text-slate-800">{t(lang, 'loginTitle')}</h2>
-
-          {!isSupabaseConfigured && (
-            <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
-              Supabase URL/Key not configured in <code>.env</code> yet. You can test the complete
-              offline-first app immediately using Demo Mode below.
-            </div>
-          )}
-
-          {/* Method tabs */}
-          <div className="mb-4 grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1 text-xs font-semibold">
+        <div className="rounded-3xl bg-white p-5 shadow-2xl">
+          {/* Segmented Android Mode Switcher */}
+          <div className="mb-4 grid grid-cols-4 gap-1 rounded-2xl bg-slate-100 p-1 text-[11px] font-bold">
             <button
               type="button"
-              onClick={() => setTab('email')}
-              className={`flex items-center justify-center gap-1 rounded-lg py-2 ${
-                tab === 'email' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
+              onClick={() => setMode('signin')}
+              className={`flex flex-col items-center gap-1 rounded-xl py-2 transition ${
+                mode === 'signin' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
               }`}
             >
-              <Mail className="h-3.5 w-3.5" /> Email OTP
+              <KeyRound className="h-3.5 w-3.5" />
+              {t(lang, 'signIn')}
             </button>
             <button
               type="button"
-              onClick={() => setTab('phone')}
-              className={`flex items-center justify-center gap-1 rounded-lg py-2 ${
-                tab === 'phone' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
+              onClick={() => setMode('signup')}
+              className={`flex flex-col items-center gap-1 rounded-xl py-2 transition ${
+                mode === 'signup' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
               }`}
             >
-              <Smartphone className="h-3.5 w-3.5" /> Phone
+              <UserPlus className="h-3.5 w-3.5" />
+              Sign Up
             </button>
             <button
               type="button"
-              onClick={() => setTab('biometric')}
-              className={`flex items-center justify-center gap-1 rounded-lg py-2 ${
-                tab === 'biometric' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
+              onClick={() => setMode('otp')}
+              className={`flex flex-col items-center gap-1 rounded-xl py-2 transition ${
+                mode === 'otp' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
               }`}
             >
-              <Fingerprint className="h-3.5 w-3.5" /> Bio / Face
+              <Mail className="h-3.5 w-3.5" />
+              OTP
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('biometric')}
+              className={`flex flex-col items-center gap-1 rounded-xl py-2 transition ${
+                mode === 'biometric' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              <Fingerprint className="h-3.5 w-3.5" />
+              Bio/Face
             </button>
           </div>
 
-          {/* Optional Live Face Verification Toggle */}
-          {tab !== 'biometric' && (
-            <div className="mb-4 rounded-xl border border-slate-200 bg-slate-50 p-3">
+          {/* Optional Live Face Verification */}
+          {mode !== 'biometric' && (
+            <div className="mb-4 rounded-2xl border border-slate-200 bg-slate-50 p-3">
               <label className="flex cursor-pointer items-center justify-between text-xs font-semibold text-slate-700">
                 <span className="flex items-center gap-1.5">
                   <ScanFace className="h-4 w-4 text-brand-700" />
@@ -270,31 +441,138 @@ export function LoginView({
             </div>
           )}
 
-          {tab === 'email' && (
+          {/* SIGN IN (EMAIL OR PHONE + PASSWORD) */}
+          {mode === 'signin' && (
+            <form onSubmit={handlePasswordSignIn} className="space-y-3">
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setIdType('email')}
+                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 ${
+                    idType === 'email' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  <Mail className="h-3.5 w-3.5" /> Email
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIdType('phone')}
+                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 ${
+                    idType === 'phone' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  <Smartphone className="h-3.5 w-3.5" /> Mobile
+                </button>
+              </div>
+
+              {idType === 'email' ? (
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@hmorix.in"
+                  className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm focus:border-brand-600 focus:outline-none"
+                />
+              ) : (
+                <input
+                  type="tel"
+                  required
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  placeholder="10-digit Mobile Number"
+                  className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm focus:border-brand-600 focus:outline-none"
+                />
+              )}
+
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Password"
+                className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm focus:border-brand-600 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-sm active:scale-[0.99] disabled:opacity-50"
+              >
+                {loading ? 'Signing in...' : t(lang, 'signIn')}
+              </button>
+            </form>
+          )}
+
+          {/* CREATE ACCOUNT / SIGN UP */}
+          {mode === 'signup' && (
+            <form onSubmit={handleSignUp} className="space-y-3">
+              <input
+                type="text"
+                required
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                placeholder="Full Name *"
+                className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm"
+              />
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Email Address *"
+                className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm"
+              />
+              <input
+                type="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="10-digit Mobile (optional)"
+                className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm"
+              />
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Password (min 8 characters) *"
+                className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm"
+              />
+              <p className="text-[11px] text-slate-500">
+                First account created becomes Super Admin; subsequent signups start as Client and can
+                be assigned staff roles by Super Admin. No Aadhaar collected.
+              </p>
+              <button
+                type="submit"
+                disabled={loading}
+                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-sm active:scale-[0.99] disabled:opacity-50"
+              >
+                <UserPlus className="h-4 w-4" />
+                {loading ? 'Creating Account...' : t(lang, 'createAccount')}
+              </button>
+            </form>
+          )}
+
+          {/* EMAIL OTP / MAGIC LINK */}
+          {mode === 'otp' && (
             <div className="space-y-3">
               <form onSubmit={handleSendOtp} className="space-y-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700">
-                    Email Address (Free OTP / Magic Link)
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="owner@medicalstore.in"
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm focus:border-brand-600 focus:outline-none"
-                  />
-                </div>
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Email Address"
+                  className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm"
+                />
                 <button
                   type="submit"
                   disabled={loading}
-                  className="w-full rounded-xl bg-brand-700 py-2.5 text-sm font-semibold text-white hover:bg-brand-800 disabled:opacity-50"
+                  className="w-full rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white"
                 >
                   {t(lang, 'sendOtp')}
                 </button>
               </form>
-
               {otpSent && (
                 <form onSubmit={handleVerifyOtp} className="space-y-2 border-t pt-3">
                   <input
@@ -303,12 +581,12 @@ export function LoginView({
                     value={otpCode}
                     onChange={(e) => setOtpCode(e.target.value)}
                     placeholder="Enter 6-digit email OTP"
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm"
+                    className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm"
                   />
                   <button
                     type="submit"
                     disabled={loading}
-                    className="w-full rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white"
+                    className="w-full rounded-2xl bg-emerald-600 py-3 text-sm font-bold text-white"
                   >
                     {t(lang, 'verifyOtp')}
                   </button>
@@ -317,106 +595,44 @@ export function LoginView({
             </div>
           )}
 
-          {tab === 'phone' && (
-            <form onSubmit={handlePhoneLogin} className="space-y-3">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  10-Digit Mobile Number (Admin-provisioned, No SMS OTP)
-                </label>
-                <input
-                  type="tel"
-                  required
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder="9876543210"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm"
-                />
+          {/* SAME-DEVICE FINGERPRINT / FACE UNLOCK */}
+          {mode === 'biometric' && (
+            <div className="space-y-3 py-2 text-center">
+              <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-3xl bg-brand-50 text-brand-700 shadow-inner">
+                <Fingerprint className="h-11 w-11" />
               </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">Password</label>
-                <input
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm"
-                />
+              <div className="text-xs text-slate-600">
+                {bioEnrolledLabel ? (
+                  <>
+                    <div className="font-semibold text-slate-900">Same-Device Profile Ready</div>
+                    <div className="mt-0.5 text-brand-800">{bioEnrolledLabel}</div>
+                  </>
+                ) : (
+                  'Sign in once with Password or Email OTP to bind Fingerprint / Face Unlock on this device.'
+                )}
               </div>
-              <button
-                type="submit"
-                disabled={loading}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-700 py-2.5 text-sm font-semibold text-white hover:bg-brand-800"
-              >
-                <KeyRound className="h-4 w-4" />
-                {t(lang, 'signIn')}
-              </button>
-            </form>
-          )}
-
-          {tab === 'biometric' && (
-            <div className="space-y-3 text-center">
-              <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-brand-50 text-brand-700">
-                <Fingerprint className="h-9 w-9" />
-              </div>
-              <p className="text-xs text-slate-600">
-                {bioEnrolledLabel
-                  ? `Enrolled device profile: ${bioEnrolledLabel}`
-                  : 'Use Android Fingerprint / Face Unlock (WebAuthn Passkey or Native Biometric) after signing in once and enabling it in Security.'}
-              </p>
               <button
                 type="button"
-                disabled={loading || !bioAvailable}
+                disabled={loading || !bioAvailable || !bioEnrolledLabel}
                 onClick={handleBiometricSignIn}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-700 py-3 text-sm font-semibold text-white hover:bg-brand-800 disabled:opacity-50"
+                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-sm active:scale-[0.99] disabled:opacity-50"
               >
                 <ShieldCheck className="h-4 w-4" />
                 {t(lang, 'loginBiometric')}
               </button>
-              {!bioAvailable && (
-                <p className="text-xs text-amber-700">
-                  Platform biometric sensor not detected in this browser context (requires HTTPS or APK).
-                </p>
-              )}
             </div>
           )}
 
           {message && (
-            <p className="mt-3 rounded-lg bg-emerald-50 p-2.5 text-xs font-medium text-emerald-800">
+            <p className="mt-3 rounded-2xl bg-emerald-50 p-3 text-xs font-medium text-emerald-800">
               {message}
             </p>
           )}
           {error && (
-            <p className="mt-3 rounded-lg bg-rose-50 p-2.5 text-xs font-medium text-rose-700">
+            <p className="mt-3 rounded-2xl bg-rose-50 p-3 text-xs font-medium text-rose-700">
               {error}
             </p>
           )}
-
-          {/* Offline Demo Role Switcher */}
-          <div className="mt-5 border-t border-slate-200 pt-4">
-            <p className="mb-2 text-center text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-              Offline Sandbox / Role Preview
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              {(
-                [
-                  ['super_admin', 'Super Admin'],
-                  ['field_agent', 'Field Agent'],
-                  ['developer', 'Developer'],
-                  ['client', 'Pharmacy Client']
-                ] as const
-              ).map(([role, label]) => (
-                <button
-                  key={role}
-                  type="button"
-                  onClick={() => onDemoLogin(role)}
-                  className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 hover:border-brand-600 hover:bg-brand-50"
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
         </div>
       </div>
     </div>
