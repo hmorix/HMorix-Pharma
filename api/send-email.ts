@@ -1,4 +1,3 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   escapeHtml,
   getSiteOrigin,
@@ -7,10 +6,12 @@ import {
   verifyCallerFromRequest
 } from './_lib/authAndMailer';
 
-interface ApiReq extends IncomingMessage {
+interface ApiReq {
+  method?: string;
+  headers: { authorization?: string };
   body?: Record<string, unknown>;
 }
-interface ApiRes extends ServerResponse {
+interface ApiRes {
   status: (code: number) => ApiRes;
   json: (payload: unknown) => void;
 }
