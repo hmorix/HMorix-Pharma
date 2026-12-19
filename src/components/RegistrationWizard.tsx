@@ -25,6 +25,8 @@ import {
 } from '../lib/validation';
 import { LiveCameraCapture } from './LiveCameraCapture';
 import { LeafletMap } from './LeafletMap';
+import { SearchableSelect } from './SearchableSelect';
+import { CITIES_BY_STATE, COUNTRIES, STATES_BY_COUNTRY } from '../data/locations';
 import { t, type Lang } from '../i18n/translations';
 import type {
   DocType,
@@ -48,6 +50,8 @@ interface WizardFormState {
   phone: string;
   email: string;
   address: string;
+  country: string;
+  state: string;
   district: string;
   lat: number;
   lng: number;
@@ -80,6 +84,8 @@ const initialFormState = (): WizardFormState => ({
   phone: '',
   email: '',
   address: '',
+  country: 'India',
+  state: 'Uttar Pradesh',
   district: 'Lucknow',
   lat: 26.8467,
   lng: 80.9462,
@@ -375,8 +381,9 @@ export function RegistrationWizard({
       const nowIso = new Date().toISOString();
 
       // Re-generate final PDF embedding the actual token
+      const finalFiles = { ...files };
       let finalPdfHash = pdfHash || undefined;
-      if (files.signature || signatureDataUrl) {
+      if (finalFiles.signature || signatureDataUrl) {
         const { pdfBlob, sha256 } = await generateAgreementPdf({
           token,
           shopName: form.shop_name,
@@ -385,7 +392,7 @@ export function RegistrationWizard({
           phone: form.phone,
           email: form.email,
           address: form.address,
-          district: form.district,
+          district: `${form.district}, ${form.state}, ${form.country}`,
           lat: form.lat,
           lng: form.lng,
           capturedAt: form.captured_at,
@@ -402,10 +409,10 @@ export function RegistrationWizard({
           stockCount: form.stock_items_count,
           dpdpConsentAt: form.dpdp_consent_at || nowIso,
           signaturePngDataUrl: signatureDataUrl || undefined,
-          selfieJpegBlob: files.agent_client_selfie?.blob
+          selfieJpegBlob: finalFiles.agent_client_selfie?.blob
         });
         finalPdfHash = sha256;
-        files.agreement_pdf = { blob: pdfBlob, name: `${token}_agreement.pdf`, mime: 'application/pdf' };
+        finalFiles.agreement_pdf = { blob: pdfBlob, name: `${token}_agreement.pdf`, mime: 'application/pdf' };
       }
 
       const record: LocalClientRecord = {
@@ -418,6 +425,8 @@ export function RegistrationWizard({
         phone: form.phone,
         email: form.email || undefined,
         address: form.address,
+        country: form.country,
+        state: form.state,
         district: form.district,
         lat: form.lat,
         lng: form.lng,
@@ -456,7 +465,7 @@ export function RegistrationWizard({
       await enqueueClientForSync(clientId);
 
       // Persist every captured blob to IndexedDB first
-      for (const [docType, fileEntry] of Object.entries(files)) {
+      for (const [docType, fileEntry] of Object.entries(finalFiles)) {
         if (!fileEntry) continue;
         const fileId = crypto.randomUUID();
         const fileRow: LocalFileBlob = {
@@ -574,64 +583,95 @@ export function RegistrationWizard({
         <span>{t(lang, 'noAadhaarNotice')}</span>
       </div>
 
-      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+      <div className="animate-slide-up rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
         {/* STEP 1: SHOP & GPS */}
         {step === 1 && (
           <div className="space-y-3">
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs font-semibold">Shop Name *</label>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Shop Name *</label>
                 <input
                   value={form.shop_name}
                   onChange={(e) => updateField('shop_name', e.target.value)}
                   placeholder="Shri Ram Medical Store"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm focus:border-brand-600 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-semibold">Owner Name *</label>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Owner Name *</label>
                 <input
                   value={form.owner_name}
                   onChange={(e) => updateField('owner_name', e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm focus:border-brand-600 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-semibold">Licence Holder Name *</label>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Licence Holder Name *</label>
                 <input
                   value={form.licence_holder_name}
                   onChange={(e) => updateField('licence_holder_name', e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm focus:border-brand-600 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-semibold">Contact Mobile (10-digit) *</label>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Contact Mobile (10-digit) *</label>
                 <input
                   type="tel"
                   value={form.phone}
                   onChange={(e) => updateField('phone', e.target.value)}
                   placeholder="9876543210"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm focus:border-brand-600 focus:outline-none"
                 />
               </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold">Email (optional)</label>
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Email (optional)</label>
                 <input
                   type="email"
                   value={form.email}
                   onChange={(e) => updateField('email', e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm focus:border-brand-600 focus:outline-none"
                 />
               </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold">UP District *</label>
-                <input
-                  value={form.district}
-                  onChange={(e) => updateField('district', e.target.value)}
-                  placeholder="Lucknow / Kanpur / Varanasi"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
-              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-3">
+              <SearchableSelect
+                label="Country *"
+                value={form.country}
+                options={COUNTRIES}
+                onChange={(val) => {
+                  const nextStates = STATES_BY_COUNTRY[val] || [];
+                  const nextState = nextStates[0] || '';
+                  const nextCities = CITIES_BY_STATE[nextState] || [];
+                  setForm((prev) => ({
+                    ...prev,
+                    country: val,
+                    state: nextState,
+                    district: nextCities[0] || ''
+                  }));
+                }}
+              />
+              <SearchableSelect
+                label="State *"
+                value={form.state}
+                options={STATES_BY_COUNTRY[form.country] || []}
+                placeholder="Search state..."
+                onChange={(val) => {
+                  const nextCities = CITIES_BY_STATE[val] || [];
+                  setForm((prev) => ({
+                    ...prev,
+                    state: val,
+                    district: nextCities[0] || ''
+                  }));
+                }}
+              />
+              <SearchableSelect
+                label="City / District *"
+                value={form.district}
+                options={CITIES_BY_STATE[form.state] || []}
+                placeholder="Search city / district..."
+                onChange={(val) => updateField('district', val)}
+              />
             </div>
 
             <div>

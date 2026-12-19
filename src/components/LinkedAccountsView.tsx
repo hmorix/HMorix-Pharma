@@ -97,7 +97,7 @@ export function LinkedAccountsView({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="animate-fade-in space-y-4">
       <div className="flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
         <span>

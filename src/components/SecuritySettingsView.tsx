@@ -3,7 +3,9 @@ import { Fingerprint, HardDrive, KeyRound, Smartphone, Trash2 } from 'lucide-rea
 import {
   checkBiometricSupport,
   clearBiometricEnrollment,
-  enrollBiometricLogin
+  enrollBiometricLogin,
+  enrollDevicePin,
+  getDevicePinEnrolledLabel
 } from '../lib/biometrics';
 import { db, requestPersistentStorage } from '../lib/db';
 import { getOrCreateDeviceId } from '../lib/device';
@@ -22,6 +24,8 @@ interface TrustedDeviceRow {
 export function SecuritySettingsView({ profile }: { profile: Profile }) {
   const [bioSupport, setBioSupport] = useState<string>('Checking...');
   const [enrolledLabel, setEnrolledLabel] = useState<string | null>(null);
+  const [pinEnrolledLabel, setPinEnrolledLabel] = useState<string | null>(null);
+  const [devicePin, setDevicePin] = useState('');
   const [persisted, setPersisted] = useState<boolean>(false);
   const [currentDeviceId, setCurrentDeviceId] = useState<string>('');
   const [devices, setDevices] = useState<TrustedDeviceRow[]>([]);
@@ -35,6 +39,7 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
     db.biometricVault.get('active_biometric').then((v) => {
       if (v) setEnrolledLabel(v.email_or_label);
     });
+    getDevicePinEnrolledLabel().then(setPinEnrolledLabel);
     requestPersistentStorage().then(setPersisted);
     getOrCreateDeviceId().then(setCurrentDeviceId);
 
@@ -76,7 +81,27 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
   const handleRemoveBiometrics = async () => {
     await clearBiometricEnrollment();
     setEnrolledLabel(null);
-    setStatusMsg('Device biometric enrollment cleared.');
+    setPinEnrolledLabel(null);
+    setStatusMsg('Device biometric & quick PIN enrollment cleared.');
+  };
+
+  const handleSaveDevicePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrMsg(null);
+    setStatusMsg(null);
+    try {
+      if (!supabase) throw new Error('Supabase session required');
+      const { data } = await supabase.auth.getSession();
+      const refreshToken = data.session?.refresh_token;
+      if (!refreshToken) throw new Error('Sign in again to bind Device PIN');
+      const label = profile.email || profile.phone || profile.full_name;
+      await enrollDevicePin(profile.id, label, profile.role, refreshToken, devicePin);
+      setPinEnrolledLabel(label);
+      setDevicePin('');
+      setStatusMsg('Offline Quick Device PIN saved on this device.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to save Device PIN');
+    }
   };
 
   const handlePinChange = async (e: React.FormEvent) => {
@@ -98,7 +123,7 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
   };
 
   return (
-    <div className="mx-auto max-w-2xl space-y-4">
+    <div className="animate-fade-in mx-auto max-w-2xl space-y-4">
       <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
         <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
           <Fingerprint className="h-4 w-4 text-brand-700" />
@@ -127,6 +152,30 @@ export function SecuritySettingsView({ profile }: { profile: Profile }) {
             Enable Fingerprint / Face Login on This Device
           </button>
         )}
+
+        <form onSubmit={handleSaveDevicePin} className="mt-4 border-t pt-3">
+          <div className="mb-1.5 text-xs font-semibold text-slate-700">
+            Quick Offline Device PIN {pinEnrolledLabel ? `(Active for ${pinEnrolledLabel})` : '(4–6 digits)'}
+          </div>
+          <div className="flex gap-2">
+            <input
+              type="password"
+              inputMode="numeric"
+              maxLength={6}
+              value={devicePin}
+              onChange={(e) => setDevicePin(e.target.value.replace(/\D/g, ''))}
+              placeholder="Set 4–6 digit PIN"
+              className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs tracking-widest"
+            />
+            <button
+              type="submit"
+              disabled={devicePin.length < 4}
+              className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
+            >
+              Save PIN
+            </button>
+          </div>
+        </form>
       </div>
 
       {/* Trusted Devices */}

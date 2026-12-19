@@ -56,6 +56,8 @@ export const defaultSupabaseTransport: SyncTransport = {
         phone: client.phone,
         email: client.email || null,
         address: client.address,
+        country: client.country || 'India',
+        state: client.state || 'Uttar Pradesh',
         district: client.district,
         lat: client.lat,
         lng: client.lng,
@@ -168,10 +170,56 @@ export async function enqueueEditHistoryForSync(historyId: string, clientId: str
   });
 }
 
-export async function processSyncQueue(
+export interface ProcessSyncOptions {
+  forceRetry?: boolean;
+  transport?: SyncTransport;
+}
+
+export async function retrySingleFile(
+  fileId: string,
   currentUserId: string,
   transport: SyncTransport = defaultSupabaseTransport
+): Promise<void> {
+  const file = await db.files.get(fileId);
+  if (!file) throw new Error('File not found in local IndexedDB');
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('Device is offline');
+  }
+  const client = await db.clients.get(file.client_id);
+  if (client && client.sync_status !== 'synced') {
+    const res = await transport.upsertClient(client);
+    await db.clients.update(client.id, {
+      original_offline_token: res.token_reassigned ? client.token : client.original_offline_token,
+      token: res.final_token || client.token,
+      sync_status: 'synced',
+      sync_error: undefined
+    });
+  }
+  const { storagePath } = await transport.uploadFile(file);
+  await transport.insertDocumentMeta(file, storagePath, currentUserId);
+  await db.files.update(file.id, {
+    storage_path: storagePath,
+    sync_status: 'synced',
+    sync_error: undefined
+  });
+  const qItem = await db.syncQueue
+    .where('entity_id')
+    .equals(fileId)
+    .and((q) => q.entity_type === 'file')
+    .first();
+  if (qItem?.id !== undefined) {
+    await db.syncQueue.delete(qItem.id);
+  }
+}
+
+export async function processSyncQueue(
+  currentUserId: string,
+  options: ProcessSyncOptions | SyncTransport = {}
 ): Promise<SyncRunSummary> {
+  const transport =
+    'uploadFile' in options ? options : options.transport || defaultSupabaseTransport;
+  const forceRetry = 'uploadFile' in options ? false : Boolean(options.forceRetry);
+
   const summary: SyncRunSummary = {
     clientsSynced: 0,
     filesSynced: 0,
@@ -183,11 +231,19 @@ export async function processSyncQueue(
     return summary;
   }
 
+  // Ensure Supabase session token is fresh before syncing queue
+  if (supabase && transport === defaultSupabaseTransport) {
+    const { data } = await supabase.auth.getSession();
+    if (!data.session) {
+      await supabase.auth.refreshSession().catch(() => {});
+    }
+  }
+
   const queueItems = sortSyncQueue(await db.syncQueue.toArray());
   const now = Date.now();
 
   for (const item of queueItems) {
-    if (!isDueForRetry(item.next_retry_at, now)) continue;
+    if (!forceRetry && !isDueForRetry(item.next_retry_at, now)) continue;
 
     try {
       if (item.entity_type === 'client') {

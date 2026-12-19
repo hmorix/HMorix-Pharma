@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Fingerprint,
   KeyRound,
+  Lock,
   Mail,
   ScanFace,
   ShieldCheck,
@@ -12,8 +13,12 @@ import {
 import { getSiteUrl, supabase, phoneToAuthEmail } from '../lib/supabase';
 import {
   authenticateWithBiometrics,
+  authenticateWithDevicePin,
   checkBiometricSupport,
-  enrollBiometricLogin
+  enrollBiometricLogin,
+  enrollDevicePin,
+  getDevicePinEnrolledLabel,
+  updateBiometricVaultToken
 } from '../lib/biometrics';
 import { db } from '../lib/db';
 import { getDeviceFriendlyLabel, registerSameDevice } from '../lib/device';
@@ -32,7 +37,7 @@ export function LoginView({
   onToggleLang,
   onAuthenticated
 }: LoginViewProps) {
-  const [mode, setMode] = useState<'signin' | 'signup' | 'otp' | 'biometric'>('signin');
+  const [mode, setMode] = useState<'signin' | 'signup' | 'otp' | 'device'>('signin');
   const [idType, setIdType] = useState<'email' | 'phone'>('email');
 
   const [fullName, setFullName] = useState('');
@@ -48,6 +53,10 @@ export function LoginView({
 
   const [bioAvailable, setBioAvailable] = useState(false);
   const [bioEnrolledLabel, setBioEnrolledLabel] = useState<string | null>(null);
+  const [pinEnrolledLabel, setPinEnrolledLabel] = useState<string | null>(null);
+  const [quickPinInput, setQuickPinInput] = useState('');
+  const [newDevicePin, setNewDevicePin] = useState('');
+
   const [pendingBind, setPendingBind] = useState<{
     profile: Profile;
     refreshToken: string;
@@ -59,11 +68,13 @@ export function LoginView({
 
   useEffect(() => {
     checkBiometricSupport().then((s) => setBioAvailable(s.available));
-    db.biometricVault.get('active_biometric').then((v) => {
-      if (v) {
-        setBioEnrolledLabel(v.email_or_label);
-        setMode('biometric');
-      }
+    Promise.all([
+      db.biometricVault.get('active_biometric'),
+      getDevicePinEnrolledLabel()
+    ]).then(([bio, pinLabel]) => {
+      if (bio) setBioEnrolledLabel(bio.email_or_label);
+      if (pinLabel) setPinEnrolledLabel(pinLabel);
+      if (bio || pinLabel) setMode('device');
     });
   }, []);
 
@@ -95,13 +106,76 @@ export function LoginView({
     refreshToken?: string
   ) => {
     const profile = await fetchProfile(uid, userEmail);
-    await registerSameDevice(uid, Boolean(bioEnrolledLabel));
+    await db.settings.put({ key: 'cached_profile', value: JSON.stringify(profile) });
+    registerSameDevice(uid, Boolean(bioEnrolledLabel)).catch(() => {});
 
     const existingBio = await db.biometricVault.get('active_biometric');
-    if (bioAvailable && !existingBio && refreshToken) {
+    const existingPin = await getDevicePinEnrolledLabel();
+
+    if (existingBio && existingBio.user_id === uid && refreshToken) {
+      await updateBiometricVaultToken(uid, refreshToken);
+    }
+
+    if (!existingBio && !existingPin && refreshToken) {
       setPendingBind({ profile, refreshToken });
       return;
     }
+    onAuthenticated(profile);
+  };
+
+  const completeDeviceUnlock = async (unlocked: {
+    refreshToken: string;
+    emailOrLabel: string;
+    userId: string;
+    role: string;
+  }) => {
+    // 1. Offline unlock path: immediately unlock cached profile locally
+    if (!navigator.onLine || !supabase) {
+      const cachedRow = await db.settings.get('cached_profile');
+      if (cachedRow?.value) {
+        const cached = JSON.parse(cachedRow.value) as Profile;
+        if (cached.id === unlocked.userId) {
+          onAuthenticated(cached);
+          return;
+        }
+      }
+      onAuthenticated({
+        id: unlocked.userId,
+        role: (unlocked.role as Profile['role']) || 'field_agent',
+        full_name: unlocked.emailOrLabel,
+        email: unlocked.emailOrLabel,
+        biometric_enabled: true
+      });
+      return;
+    }
+
+    // 2. Online unlock path: check active session first, else refresh stored token
+    const { data: currentSess } = await supabase.auth.getSession();
+    if (currentSess.session?.user?.id === unlocked.userId) {
+      if (currentSess.session.refresh_token) {
+        await updateBiometricVaultToken(unlocked.userId, currentSess.session.refresh_token);
+      }
+      const profile = await fetchProfile(unlocked.userId, currentSess.session.user.email);
+      await db.settings.put({ key: 'cached_profile', value: JSON.stringify(profile) });
+      registerSameDevice(unlocked.userId, true).catch(() => {});
+      onAuthenticated(profile);
+      return;
+    }
+
+    const { data, error: refErr } = await supabase.auth.refreshSession({
+      refresh_token: unlocked.refreshToken
+    });
+    if (refErr || !data.user) {
+      throw new Error(
+        'Saved device session expired. Please sign in once with Password or OTP to refresh this device.'
+      );
+    }
+    if (data.session?.refresh_token) {
+      await updateBiometricVaultToken(data.user.id, data.session.refresh_token);
+    }
+    const profile = await fetchProfile(data.user.id, data.user.email);
+    await db.settings.put({ key: 'cached_profile', value: JSON.stringify(profile) });
+    registerSameDevice(data.user.id, true).catch(() => {});
     onAuthenticated(profile);
   };
 
@@ -248,26 +322,11 @@ export function LoginView({
   };
 
   const handleBiometricSignIn = async () => {
-    if (!supabase) {
-      setError('Supabase environment variables are not configured.');
-      return;
-    }
     setLoading(true);
     setError(null);
     try {
       const unlocked = await authenticateWithBiometrics();
-      const { data, error: refErr } = await supabase.auth.refreshSession({
-        refresh_token: unlocked.refreshToken
-      });
-      if (refErr || !data.user) {
-        throw new Error(
-          refErr?.message ||
-            'Session expired on server. Sign in once with Password/OTP and re-bind this device.'
-        );
-      }
-      const profile = await fetchProfile(data.user.id, data.user.email);
-      await registerSameDevice(data.user.id, true);
-      onAuthenticated(profile);
+      await completeDeviceUnlock(unlocked);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Biometric authentication failed');
     } finally {
@@ -275,7 +334,21 @@ export function LoginView({
     }
   };
 
-  const handleBindSameDevice = async () => {
+  const handleDevicePinSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    try {
+      const unlocked = await authenticateWithDevicePin(quickPinInput);
+      await completeDeviceUnlock(unlocked);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Incorrect Device PIN');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleBindSameDeviceBio = async () => {
     if (!pendingBind) return;
     setLoading(true);
     setError(null);
@@ -288,7 +361,28 @@ export function LoginView({
       );
       onAuthenticated(pendingBind.profile);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Biometric enrollment failed');
+      setError(err instanceof Error ? err.message : 'Biometric enrollment failed. You can set a Quick Device PIN below instead.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleBindDevicePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingBind) return;
+    setLoading(true);
+    setError(null);
+    try {
+      await enrollDevicePin(
+        pendingBind.profile.id,
+        pendingBind.profile.email || pendingBind.profile.phone || pendingBind.profile.full_name,
+        pendingBind.profile.role,
+        pendingBind.refreshToken,
+        newDevicePin
+      );
+      onAuthenticated(pendingBind.profile);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save Device PIN');
     } finally {
       setLoading(false);
     }
@@ -296,8 +390,8 @@ export function LoginView({
 
   if (pendingBind) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4">
-        <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-xl">
+      <div className="animate-fade-in flex min-h-screen items-center justify-center bg-gradient-to-br from-brand-950 via-brand-900 to-slate-900 p-4">
+        <div className="animate-scale-in w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl">
           <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-brand-100 text-brand-700">
             <Fingerprint className="h-9 w-9" />
           </div>
@@ -305,30 +399,59 @@ export function LoginView({
             {t(lang, 'sameDeviceBind')}
           </h2>
           <p className="mt-1 text-center text-xs text-slate-600">
-            Device: <strong>{getDeviceFriendlyLabel()}</strong>. Bind your Fingerprint or Face Unlock
-            now so you can sign in with 1 tap next time on this phone.
+            Device: <strong>{getDeviceFriendlyLabel()}</strong>. Bind Fingerprint/Face or set a quick
+            4–6 digit Device PIN so you can unlock instantly — even offline!
           </p>
+
           {error && (
             <p className="mt-3 rounded-xl bg-rose-50 p-2.5 text-xs font-medium text-rose-700">
               {error}
             </p>
           )}
-          <div className="mt-5 space-y-2">
-            <button
-              type="button"
-              disabled={loading}
-              onClick={handleBindSameDevice}
-              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-sm active:scale-[0.99]"
-            >
-              <CheckCircle2 className="h-4 w-4" />
-              Enable Fingerprint / Face Unlock
-            </button>
+
+          <div className="mt-5 space-y-3">
+            {bioAvailable && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleBindSameDeviceBio}
+                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-sm transition active:scale-[0.98]"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                Enable Fingerprint / Face Unlock
+              </button>
+            )}
+
+            <form onSubmit={handleBindDevicePin} className="space-y-2 rounded-2xl border border-slate-200 bg-slate-50 p-3">
+              <div className="text-xs font-semibold text-slate-700">
+                Or Set Offline Quick Device PIN (4–6 digits)
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={newDevicePin}
+                  onChange={(e) => setNewDevicePin(e.target.value.replace(/\D/g, ''))}
+                  placeholder="e.g. 2580"
+                  className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm tracking-widest"
+                />
+                <button
+                  type="submit"
+                  disabled={loading || newDevicePin.length < 4}
+                  className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
+                >
+                  Save PIN
+                </button>
+              </div>
+            </form>
+
             <button
               type="button"
               onClick={() => onAuthenticated(pendingBind.profile)}
               className="w-full rounded-2xl py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100"
             >
-              Skip for now
+              Continue to App (Skip for now)
             </button>
           </div>
         </div>
@@ -337,37 +460,36 @@ export function LoginView({
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-brand-900 via-brand-800 to-slate-900 px-4 py-6 text-slate-900">
+    <div className="min-h-screen bg-gradient-to-br from-brand-950 via-brand-900 to-slate-900 px-4 py-6 text-slate-900">
       <div className="mx-auto max-w-md">
-        {/* Android-style App Header */}
-        <div className="mb-5 flex items-center justify-between text-white">
+        <div className="animate-fade-in mb-5 flex items-center justify-between text-white">
           <div className="flex items-center gap-3">
             <img
               src="/icons/icon.svg"
               alt="HMorix Pharma"
-              className="h-11 w-11 rounded-2xl shadow-md"
+              className="h-12 w-12 rounded-2xl shadow-lg ring-2 ring-white/20"
             />
             <div>
-              <h1 className="text-xl font-bold tracking-tight">{t(lang, 'appTitle')}</h1>
+              <h1 className="text-xl font-extrabold tracking-tight">{t(lang, 'appTitle')}</h1>
               <p className="text-[11px] text-brand-100">{t(lang, 'appSubtitle')}</p>
             </div>
           </div>
           <button
             type="button"
             onClick={onToggleLang}
-            className="rounded-full border border-white/30 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white active:scale-95"
+            className="rounded-full border border-white/30 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur transition active:scale-95"
           >
             {lang === 'en' ? 'हिंदी' : 'EN'}
           </button>
         </div>
 
-        <div className="rounded-3xl bg-white p-5 shadow-2xl">
+        <div className="animate-slide-up rounded-3xl bg-white p-5 shadow-2xl">
           {/* Segmented Android Mode Switcher */}
           <div className="mb-4 grid grid-cols-4 gap-1 rounded-2xl bg-slate-100 p-1 text-[11px] font-bold">
             <button
               type="button"
-              onClick={() => setMode('signin')}
-              className={`flex flex-col items-center gap-1 rounded-xl py-2 transition ${
+              onClick={() => { setMode('signin'); setError(null); }}
+              className={`flex flex-col items-center gap-1 rounded-xl py-2.5 transition ${
                 mode === 'signin' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
               }`}
             >
@@ -376,8 +498,8 @@ export function LoginView({
             </button>
             <button
               type="button"
-              onClick={() => setMode('signup')}
-              className={`flex flex-col items-center gap-1 rounded-xl py-2 transition ${
+              onClick={() => { setMode('signup'); setError(null); }}
+              className={`flex flex-col items-center gap-1 rounded-xl py-2.5 transition ${
                 mode === 'signup' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
               }`}
             >
@@ -386,8 +508,8 @@ export function LoginView({
             </button>
             <button
               type="button"
-              onClick={() => setMode('otp')}
-              className={`flex flex-col items-center gap-1 rounded-xl py-2 transition ${
+              onClick={() => { setMode('otp'); setError(null); }}
+              className={`flex flex-col items-center gap-1 rounded-xl py-2.5 transition ${
                 mode === 'otp' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
               }`}
             >
@@ -396,18 +518,18 @@ export function LoginView({
             </button>
             <button
               type="button"
-              onClick={() => setMode('biometric')}
-              className={`flex flex-col items-center gap-1 rounded-xl py-2 transition ${
-                mode === 'biometric' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
+              onClick={() => { setMode('device'); setError(null); }}
+              className={`flex flex-col items-center gap-1 rounded-xl py-2.5 transition ${
+                mode === 'device' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
               }`}
             >
               <Fingerprint className="h-3.5 w-3.5" />
-              Bio/Face
+              Device
             </button>
           </div>
 
           {/* Optional Live Face Verification */}
-          {mode !== 'biometric' && (
+          {(mode === 'signin' || mode === 'signup') && (
             <div className="mb-4 rounded-2xl border border-slate-200 bg-slate-50 p-3">
               <label className="flex cursor-pointer items-center justify-between text-xs font-semibold text-slate-700">
                 <span className="flex items-center gap-1.5">
@@ -427,7 +549,7 @@ export function LoginView({
               {requireLiveFace && (
                 <div className="mt-2">
                   <LiveCameraCapture
-                    label="Verify Live Face (Front Camera)"
+                    label="Verify Live Face"
                     facingMode="user"
                     requireFaceCheck
                     previewUrl={facePreview}
@@ -441,14 +563,14 @@ export function LoginView({
             </div>
           )}
 
-          {/* SIGN IN (EMAIL OR PHONE + PASSWORD) */}
+          {/* SIGN IN */}
           {mode === 'signin' && (
-            <form onSubmit={handlePasswordSignIn} className="space-y-3">
+            <form onSubmit={handlePasswordSignIn} className="animate-fade-in space-y-3">
               <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 text-xs font-semibold">
                 <button
                   type="button"
                   onClick={() => setIdType('email')}
-                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 ${
+                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 transition ${
                     idType === 'email' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
                   }`}
                 >
@@ -457,7 +579,7 @@ export function LoginView({
                 <button
                   type="button"
                   onClick={() => setIdType('phone')}
-                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 ${
+                  className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 transition ${
                     idType === 'phone' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
                   }`}
                 >
@@ -496,16 +618,16 @@ export function LoginView({
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-sm active:scale-[0.99] disabled:opacity-50"
+                className="w-full rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-md transition hover:bg-brand-800 active:scale-[0.98] disabled:opacity-50"
               >
                 {loading ? 'Signing in...' : t(lang, 'signIn')}
               </button>
             </form>
           )}
 
-          {/* CREATE ACCOUNT / SIGN UP */}
+          {/* SIGN UP */}
           {mode === 'signup' && (
-            <form onSubmit={handleSignUp} className="space-y-3">
+            <form onSubmit={handleSignUp} className="animate-fade-in space-y-3">
               <input
                 type="text"
                 required
@@ -538,14 +660,10 @@ export function LoginView({
                 placeholder="Password (min 8 characters) *"
                 className="w-full rounded-2xl border border-slate-300 px-3.5 py-3 text-sm"
               />
-              <p className="text-[11px] text-slate-500">
-                First account created becomes Super Admin; subsequent signups start as Client and can
-                be assigned staff roles by Super Admin. No Aadhaar collected.
-              </p>
               <button
                 type="submit"
                 disabled={loading}
-                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-sm active:scale-[0.99] disabled:opacity-50"
+                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-md transition active:scale-[0.98] disabled:opacity-50"
               >
                 <UserPlus className="h-4 w-4" />
                 {loading ? 'Creating Account...' : t(lang, 'createAccount')}
@@ -553,9 +671,9 @@ export function LoginView({
             </form>
           )}
 
-          {/* EMAIL OTP / MAGIC LINK */}
+          {/* OTP */}
           {mode === 'otp' && (
-            <div className="space-y-3">
+            <div className="animate-fade-in space-y-3">
               <form onSubmit={handleSendOtp} className="space-y-3">
                 <input
                   type="email"
@@ -595,41 +713,75 @@ export function LoginView({
             </div>
           )}
 
-          {/* SAME-DEVICE FINGERPRINT / FACE UNLOCK */}
-          {mode === 'biometric' && (
-            <div className="space-y-3 py-2 text-center">
+          {/* SAME-DEVICE FINGERPRINT / FACE / PIN UNLOCK */}
+          {mode === 'device' && (
+            <div className="animate-fade-in space-y-4 py-2 text-center">
               <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-3xl bg-brand-50 text-brand-700 shadow-inner">
                 <Fingerprint className="h-11 w-11" />
               </div>
-              <div className="text-xs text-slate-600">
-                {bioEnrolledLabel ? (
-                  <>
-                    <div className="font-semibold text-slate-900">Same-Device Profile Ready</div>
-                    <div className="mt-0.5 text-brand-800">{bioEnrolledLabel}</div>
-                  </>
-                ) : (
-                  'Sign in once with Password or Email OTP to bind Fingerprint / Face Unlock on this device.'
-                )}
-              </div>
-              <button
-                type="button"
-                disabled={loading || !bioAvailable || !bioEnrolledLabel}
-                onClick={handleBiometricSignIn}
-                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-sm active:scale-[0.99] disabled:opacity-50"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                {t(lang, 'loginBiometric')}
-              </button>
+
+              {bioEnrolledLabel ? (
+                <div className="space-y-2">
+                  <div className="text-xs font-bold text-slate-900">
+                    Same-Device Biometric Ready
+                  </div>
+                  <div className="text-xs font-semibold text-brand-800">{bioEnrolledLabel}</div>
+                  <button
+                    type="button"
+                    disabled={loading || !bioAvailable}
+                    onClick={handleBiometricSignIn}
+                    className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-700 py-3.5 text-sm font-bold text-white shadow-md transition active:scale-[0.98] disabled:opacity-50"
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                    {loading ? 'Unlocking...' : t(lang, 'loginBiometric')}
+                  </button>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-600">
+                  Fingerprint / Face is not bound on this browser yet. Sign in once with Password or
+                  OTP to bind this device.
+                </p>
+              )}
+
+              {pinEnrolledLabel && (
+                <form
+                  onSubmit={handleDevicePinSignIn}
+                  className="space-y-2 rounded-2xl border border-slate-200 bg-slate-50 p-3 text-left"
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <Lock className="h-3.5 w-3.5 text-brand-700" />
+                    Quick Device PIN ({pinEnrolledLabel})
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={quickPinInput}
+                      onChange={(e) => setQuickPinInput(e.target.value.replace(/\D/g, ''))}
+                      placeholder="Enter Device PIN"
+                      className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm tracking-widest"
+                    />
+                    <button
+                      type="submit"
+                      disabled={loading || quickPinInput.length < 4}
+                      className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
+                    >
+                      Unlock
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           )}
 
           {message && (
-            <p className="mt-3 rounded-2xl bg-emerald-50 p-3 text-xs font-medium text-emerald-800">
+            <p className="animate-fade-in mt-3 rounded-2xl bg-emerald-50 p-3 text-xs font-medium text-emerald-800">
               {message}
             </p>
           )}
           {error && (
-            <p className="mt-3 rounded-2xl bg-rose-50 p-3 text-xs font-medium text-rose-700">
+            <p className="animate-fade-in mt-3 rounded-2xl bg-rose-50 p-3 text-xs font-medium text-rose-700">
               {error}
             </p>
           )}

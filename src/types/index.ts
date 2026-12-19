@@ -74,6 +74,8 @@ export interface LocalClientRecord {
   phone: string;
   email?: string;
   address: string;
+  country?: string;
+  state?: string;
   district: string;
   lat: number;
   lng: number;

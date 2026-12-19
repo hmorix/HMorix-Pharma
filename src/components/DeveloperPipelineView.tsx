@@ -164,7 +164,7 @@ export function DeveloperPipelineView({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="animate-fade-in space-y-4">
       {mustChangePin && (
         <form
           onSubmit={handleChangeDefaultPin}

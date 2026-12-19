@@ -33,6 +33,8 @@ export const shopStepSchema = z.object({
     .min(5, 'Full shop address is required')
     .max(400)
     .refine(assertNoAadhaar, 'DPDP compliance: do not include Aadhaar references'),
+  country: z.string().trim().min(2).max(80),
+  state: z.string().trim().min(2).max(80),
   district: z.string().trim().min(2).max(80),
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180)

@@ -110,7 +110,7 @@ export async function enrollBiometricLogin(
         authenticatorSelection: {
           authenticatorAttachment: 'platform',
           userVerification: 'required',
-          residentKey: 'preferred'
+          residentKey: 'discouraged'
         },
         timeout: 60000
       }
@@ -167,6 +167,33 @@ export async function enrollBiometricLogin(
   return { credentialId, mode: support.mode };
 }
 
+export async function updateBiometricVaultToken(
+  userId: string,
+  newRefreshToken: string
+): Promise<void> {
+  const vault = await db.biometricVault.get('active_biometric');
+  if (!vault || vault.user_id !== userId || !newRefreshToken) return;
+
+  const aesKey = await crypto.subtle.importKey(
+    'jwk',
+    vault.aes_key_jwk,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt']
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(new ArrayBuffer(12)));
+  const cipher = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    aesKey,
+    new TextEncoder().encode(newRefreshToken)
+  );
+  await db.biometricVault.update('active_biometric', {
+    encrypted_refresh_token: toBase64(cipher),
+    iv_base64: toBase64(iv),
+    updated_at: new Date().toISOString()
+  });
+}
+
 export async function authenticateWithBiometrics(): Promise<{
   refreshToken: string;
   emailOrLabel: string;
@@ -199,8 +226,7 @@ export async function authenticateWithBiometrics(): Promise<{
         allowCredentials: [
           {
             id: fromBase64(vault.credential_id),
-            type: 'public-key',
-            transports: ['internal']
+            type: 'public-key'
           }
         ],
         userVerification: 'required',
@@ -236,4 +262,104 @@ export async function authenticateWithBiometrics(): Promise<{
 
 export async function clearBiometricEnrollment(): Promise<void> {
   await db.biometricVault.delete('active_biometric');
+  await db.settings.delete('device_pin_vault');
+}
+
+interface DevicePinVault {
+  user_id: string;
+  email_or_label: string;
+  role: string;
+  pin_hash: string;
+  salt: string;
+  encrypted_refresh_token: string;
+  iv_base64: string;
+  aes_key_jwk: JsonWebKey;
+}
+
+async function hashPinWithSalt(pin: string, salt: string): Promise<string> {
+  const buf = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`${salt}:${pin}`)
+  );
+  return toBase64(buf);
+}
+
+export async function enrollDevicePin(
+  userId: string,
+  emailOrLabel: string,
+  role: string,
+  refreshToken: string,
+  pin: string
+): Promise<void> {
+  if (!/^\d{4,6}$/.test(pin)) {
+    throw new Error('Device PIN must be 4 to 6 digits');
+  }
+  const salt = toBase64(crypto.getRandomValues(new Uint8Array(16)));
+  const pinHash = await hashPinWithSalt(pin, salt);
+  const aesKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, [
+    'encrypt',
+    'decrypt'
+  ]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    aesKey,
+    new TextEncoder().encode(refreshToken)
+  );
+  const payload: DevicePinVault = {
+    user_id: userId,
+    email_or_label: emailOrLabel,
+    role,
+    pin_hash: pinHash,
+    salt,
+    encrypted_refresh_token: toBase64(cipher),
+    iv_base64: toBase64(iv),
+    aes_key_jwk: await crypto.subtle.exportKey('jwk', aesKey)
+  };
+  await db.settings.put({ key: 'device_pin_vault', value: JSON.stringify(payload) });
+}
+
+export async function getDevicePinEnrolledLabel(): Promise<string | null> {
+  const row = await db.settings.get('device_pin_vault');
+  if (!row?.value) return null;
+  try {
+    return (JSON.parse(row.value) as DevicePinVault).email_or_label;
+  } catch {
+    return null;
+  }
+}
+
+export async function authenticateWithDevicePin(pin: string): Promise<{
+  refreshToken: string;
+  emailOrLabel: string;
+  userId: string;
+  role: string;
+}> {
+  const row = await db.settings.get('device_pin_vault');
+  if (!row?.value) {
+    throw new Error('No Device PIN set on this device.');
+  }
+  const vault = JSON.parse(row.value) as DevicePinVault;
+  const check = await hashPinWithSalt(pin, vault.salt);
+  if (check !== vault.pin_hash) {
+    throw new Error('Incorrect Device PIN');
+  }
+  const aesKey = await crypto.subtle.importKey(
+    'jwk',
+    vault.aes_key_jwk,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt']
+  );
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: fromBase64(vault.iv_base64) },
+    aesKey,
+    fromBase64(vault.encrypted_refresh_token)
+  );
+  return {
+    refreshToken: new TextDecoder().decode(plainBuf),
+    emailOrLabel: vault.email_or_label,
+    userId: vault.user_id,
+    role: vault.role
+  };
 }

@@ -50,7 +50,7 @@ export function SyncQueueView({
   const handleRunSync = async () => {
     setSyncing(true);
     try {
-      const summary = await processSyncQueue(profile.id);
+      const summary = await processSyncQueue(profile.id, { forceRetry: true });
       setLastSummary(summary);
     } finally {
       setSyncing(false);
@@ -70,7 +70,7 @@ export function SyncQueueView({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="animate-fade-in space-y-4">
       <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>

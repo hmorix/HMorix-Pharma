@@ -17,6 +17,7 @@ import {
   X
 } from 'lucide-react';
 import { db, DEFAULT_FSDA_CHECKLIST, requestPersistentStorage } from './lib/db';
+import { updateBiometricVaultToken } from './lib/biometrics';
 import { registerSameDevice } from './lib/device';
 import { supabase } from './lib/supabase';
 import { processSyncQueue } from './lib/syncEngine';
@@ -72,25 +73,76 @@ export default function App() {
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
 
+    const cacheProfile = async (p: Profile) => {
+      await db.settings.put({ key: 'cached_profile', value: JSON.stringify(p) });
+    };
+
+    const loadCachedProfile = async (): Promise<Profile | null> => {
+      const row = await db.settings.get('cached_profile');
+      if (!row?.value) return null;
+      try {
+        return JSON.parse(row.value) as Profile;
+      } catch {
+        return null;
+      }
+    };
+
     const sb = supabase;
+    let subscription: { unsubscribe: () => void } | null = null;
+
     if (sb) {
+      const { data: subData } = sb.auth.onAuthStateChange(async (event, session) => {
+        if (session?.user && session.refresh_token) {
+          await updateBiometricVaultToken(session.user.id, session.refresh_token);
+        }
+        if (event === 'SIGNED_OUT') {
+          await db.settings.delete('cached_profile');
+        }
+      });
+      subscription = subData.subscription;
+
       sb.auth
         .getSession()
         .then(async ({ data }) => {
           if (data.session?.user) {
-            const { data: prof } = await sb
-              .from('profiles')
-              .select('*')
-              .eq('id', data.session.user.id)
-              .maybeSingle();
-            if (prof) {
-              const p = prof as Profile;
-              setProfile(p);
-              await registerSameDevice(p.id, p.biometric_enabled);
-              if (p.role === 'client') setActiveTab('tickets');
-              else if (p.role === 'developer') setActiveTab('pipeline');
+            if (data.session.refresh_token) {
+              await updateBiometricVaultToken(data.session.user.id, data.session.refresh_token);
+            }
+            if (navigator.onLine) {
+              const { data: prof } = await sb
+                .from('profiles')
+                .select('*')
+                .eq('id', data.session.user.id)
+                .maybeSingle();
+              if (prof) {
+                const p = prof as Profile;
+                setProfile(p);
+                await cacheProfile(p);
+                registerSameDevice(p.id, p.biometric_enabled).catch(() => {});
+                if (p.role === 'client') setActiveTab('tickets');
+                else if (p.role === 'developer') setActiveTab('pipeline');
+                return;
+              }
+            }
+            // Offline or network unreachable: keep user logged in from cached profile
+            const cached = await loadCachedProfile();
+            if (cached && cached.id === data.session.user.id) {
+              setProfile(cached);
+              if (cached.role === 'client') setActiveTab('tickets');
+              else if (cached.role === 'developer') setActiveTab('pipeline');
+            }
+          } else if (!navigator.onLine) {
+            const cached = await loadCachedProfile();
+            if (cached) {
+              setProfile(cached);
+              if (cached.role === 'client') setActiveTab('tickets');
+              else if (cached.role === 'developer') setActiveTab('pipeline');
             }
           }
+        })
+        .catch(async () => {
+          const cached = await loadCachedProfile();
+          if (cached) setProfile(cached);
         })
         .finally(() => setAuthBooting(false));
     } else {
@@ -100,6 +152,7 @@ export default function App() {
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      subscription?.unsubscribe();
     };
   }, []);
 
@@ -131,7 +184,9 @@ export default function App() {
 
   const handleSignOut = async () => {
     setMoreSheetOpen(false);
-    if (supabase) await supabase.auth.signOut();
+    await db.settings.delete('cached_profile');
+    // Use local scope so server refresh token in biometricVault remains valid for Same-Device Unlock
+    if (supabase) await supabase.auth.signOut({ scope: 'local' });
     setProfile(null);
   };
 
@@ -150,6 +205,7 @@ export default function App() {
         lang={lang}
         onToggleLang={() => setLang((l) => (l === 'en' ? 'hi' : 'en'))}
         onAuthenticated={(prof) => {
+          db.settings.put({ key: 'cached_profile', value: JSON.stringify(prof) });
           setProfile(prof);
           setActiveTab(
             prof.role === 'client' ? 'tickets' : prof.role === 'developer' ? 'pipeline' : 'register'
@@ -232,7 +288,7 @@ export default function App() {
       </header>
 
       {/* Main Content Area */}
-      <main className="mx-auto max-w-5xl px-3 py-4 sm:px-4">
+      <main className="animate-fade-in mx-auto max-w-5xl px-3 py-4 sm:px-4">
         {syncBanner && (
           <div className="mb-3 rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900 shadow-sm">
             {syncBanner}
@@ -312,11 +368,11 @@ export default function App() {
       {/* Android Material Bottom Sheet Drawer */}
       {moreSheetOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[1px]"
+          className="animate-fade-in fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[2px]"
           onClick={() => setMoreSheetOpen(false)}
         >
           <div
-            className="w-full max-w-lg rounded-t-3xl bg-white p-5 pb-8 shadow-2xl"
+            className="animate-slide-up w-full max-w-lg rounded-t-3xl bg-white p-5 pb-8 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mx-auto mb-3 h-1.5 w-12 rounded-full bg-slate-300" />

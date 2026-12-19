@@ -194,7 +194,7 @@ export function TicketsAndPortalView({
   );
 
   return (
-    <div className="space-y-4">
+    <div className="animate-fade-in space-y-4">
       {/* Client Live Pipeline Progress */}
       {isClient && myClient && (
         <div className="rounded-2xl border border-slate-200 bg-white p-4">

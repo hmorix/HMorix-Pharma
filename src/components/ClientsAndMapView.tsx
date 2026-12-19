@@ -1,14 +1,150 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { Edit3, History, List, Mail, Map as MapIcon, Search } from 'lucide-react';
+import {
+  Edit3,
+  FileText,
+  History,
+  List,
+  Mail,
+  Map as MapIcon,
+  RefreshCw,
+  Search
+} from 'lucide-react';
 import { db } from '../lib/db';
 import { sendAgencyEmailApi } from '../lib/emailClient';
-import { enqueueClientForSync, enqueueEditHistoryForSync } from '../lib/syncEngine';
+import {
+  enqueueClientForSync,
+  enqueueEditHistoryForSync,
+  retrySingleFile
+} from '../lib/syncEngine';
 import { supabase } from '../lib/supabase';
 import { LeafletMap } from './LeafletMap';
 import { StatusBadge } from './StatusBadge';
 import type { Lang } from '../i18n/translations';
-import type { LocalClientRecord, Profile } from '../types';
+import type { DocType, LocalClientRecord, LocalFileBlob, Profile, SyncStatus } from '../types';
+
+interface RemoteDocRow {
+  id: string;
+  client_id: string;
+  doc_type: DocType;
+  storage_path: string;
+  mime_type: string;
+  file_size_bytes: number;
+  sha256_hash?: string | null;
+  captured_at: string;
+}
+
+function DocumentPreviewCard({
+  localFile,
+  remoteDoc,
+  lang,
+  userId,
+  onRetried
+}: {
+  localFile?: LocalFileBlob;
+  remoteDoc?: RemoteDocRow;
+  lang: Lang;
+  userId: string;
+  onRetried: () => void;
+}) {
+  const [localUrl, setLocalUrl] = useState<string | null>(null);
+  const [signedUrl, setSignedUrl] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [retryErr, setRetryErr] = useState<string | null>(null);
+
+  const mimeType = localFile?.mime_type || remoteDoc?.mime_type || 'application/octet-stream';
+  const docType = localFile?.doc_type || remoteDoc?.doc_type || 'document';
+  const storagePath = localFile?.storage_path || remoteDoc?.storage_path;
+  const status: SyncStatus = localFile?.sync_status || 'synced';
+  const isImage = mimeType.startsWith('image/');
+
+  useEffect(() => {
+    if (!localFile?.blob || !isImage) return;
+    const url = URL.createObjectURL(localFile.blob);
+    setLocalUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [localFile?.id, localFile?.blob, isImage]);
+
+  useEffect(() => {
+    if (!supabase || !storagePath || !navigator.onLine) return;
+    supabase.storage
+      .from('pharma-docs')
+      .createSignedUrl(storagePath, 300)
+      .then(({ data }) => {
+        if (data?.signedUrl) setSignedUrl(data.signedUrl);
+      });
+  }, [storagePath]);
+
+  const handleRetry = async () => {
+    if (!localFile) return;
+    setRetrying(true);
+    setRetryErr(null);
+    try {
+      await retrySingleFile(localFile.id, userId);
+      onRetried();
+    } catch (err) {
+      setRetryErr(err instanceof Error ? err.message : 'Retry upload failed');
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const imgSrc = signedUrl || localUrl;
+
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-2.5 text-xs transition hover:border-brand-300">
+      <div className="mb-1.5 flex items-center justify-between gap-1">
+        <span className="font-bold uppercase tracking-wide text-slate-700">
+          {docType.replace(/_/g, ' ')}
+        </span>
+        <StatusBadge status={status} lang={lang} isPhoto={isImage} />
+      </div>
+
+      {isImage && imgSrc ? (
+        <img
+          src={imgSrc}
+          alt={docType}
+          className="h-32 w-full rounded-xl border border-slate-200 bg-white object-cover"
+        />
+      ) : (
+        <div className="flex h-20 items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white text-slate-500">
+          <FileText className="mr-1.5 h-4 w-4" />
+          {mimeType === 'application/pdf' ? 'Signed Agreement PDF' : mimeType}
+        </div>
+      )}
+
+      {(localFile?.sync_error || retryErr) && (
+        <div className="mt-1.5 rounded-lg bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700">
+          {retryErr || localFile?.sync_error}
+        </div>
+      )}
+
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+        {localFile && status !== 'synced' && (
+          <button
+            type="button"
+            disabled={retrying}
+            onClick={handleRetry}
+            className="inline-flex items-center gap-1 rounded-lg bg-brand-700 px-2.5 py-1 text-[11px] font-bold text-white shadow-sm active:scale-95 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${retrying ? 'animate-spin' : ''}`} />
+            {retrying ? 'Uploading...' : 'Retry Upload'}
+          </button>
+        )}
+        {signedUrl && (
+          <a
+            href={signedUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[11px] font-semibold text-brand-700 underline"
+          >
+            Open Signed File
+          </a>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export function ClientsAndMapView({
   lang,
@@ -25,14 +161,17 @@ export function ClientsAndMapView({
   const [editShopName, setEditShopName] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editAddress, setEditAddress] = useState('');
-  const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
   const [mailNotice, setMailNotice] = useState<string | null>(null);
+  const [remoteClients, setRemoteClients] = useState<LocalClientRecord[]>([]);
+  const [remoteDocs, setRemoteDocs] = useState<RemoteDocRow[]>([]);
+  const [refreshTick, setRefreshTick] = useState(0);
 
-  const clients = useLiveQuery(() => db.clients.orderBy('captured_at').reverse().toArray(), []) || [];
-  const selectedFiles =
+  const localClients =
+    useLiveQuery(() => db.clients.orderBy('captured_at').reverse().toArray(), []) || [];
+  const selectedLocalFiles =
     useLiveQuery(
       () => (selected ? db.files.where('client_id').equals(selected.id).toArray() : []),
-      [selected?.id]
+      [selected?.id, refreshTick]
     ) || [];
   const editHistory =
     useLiveQuery(
@@ -43,18 +182,80 @@ export function ClientsAndMapView({
       [selected?.id]
     ) || [];
 
+  // Pull synced clients from Supabase when online so records & photos work across devices
+  useEffect(() => {
+    if (!supabase || !navigator.onLine) return;
+    supabase
+      .from('clients')
+      .select('*')
+      .order('captured_at', { ascending: false })
+      .limit(200)
+      .then(({ data }) => {
+        if (data) {
+          setRemoteClients(
+            data.map((row) => ({
+              ...(row as LocalClientRecord),
+              sync_status: 'synced' as const
+            }))
+          );
+        }
+      });
+  }, [refreshTick]);
+
+  // Pull remote client_documents for the selected store
+  useEffect(() => {
+    if (!supabase || !selected || !navigator.onLine) {
+      setRemoteDocs([]);
+      return;
+    }
+    supabase
+      .from('client_documents')
+      .select('id, client_id, doc_type, storage_path, mime_type, file_size_bytes, sha256_hash, captured_at')
+      .eq('client_id', selected.id)
+      .then(({ data }) => {
+        if (data) setRemoteDocs(data as RemoteDocRow[]);
+      });
+  }, [selected?.id, refreshTick]);
+
+  // Merge local Dexie records (authoritative for pending/failed) with remote synced records
+  const mergedClients = useMemo(() => {
+    const byId = new Map<string, LocalClientRecord>();
+    for (const rc of remoteClients) byId.set(rc.id, rc);
+    for (const lc of localClients) {
+      const existing = byId.get(lc.id);
+      if (!existing || lc.sync_status !== 'synced') {
+        byId.set(lc.id, lc);
+      }
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => new Date(b.captured_at).getTime() - new Date(a.captured_at).getTime()
+    );
+  }, [localClients, remoteClients]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return clients.filter((c) => {
+    return mergedClients.filter((c) => {
       const matchesQuery =
         !q ||
         c.token.toLowerCase().includes(q) ||
         c.shop_name.toLowerCase().includes(q) ||
-        c.phone.toLowerCase().includes(q);
+        c.phone.toLowerCase().includes(q) ||
+        c.district.toLowerCase().includes(q) ||
+        (c.state || '').toLowerCase().includes(q);
       const matchesDate = !dateFilter || c.captured_at.slice(0, 10) === dateFilter;
       return matchesQuery && matchesDate;
     });
-  }, [clients, query, dateFilter]);
+  }, [mergedClients, query, dateFilter]);
+
+  const mergedDocs = useMemo(() => {
+    const byId = new Map<string, { local?: LocalFileBlob; remote?: RemoteDocRow }>();
+    for (const r of remoteDocs) byId.set(r.id, { remote: r });
+    for (const l of selectedLocalFiles) {
+      const cur = byId.get(l.id) || {};
+      byId.set(l.id, { ...cur, local: l });
+    }
+    return Array.from(byId.entries()).map(([id, pair]) => ({ id, ...pair }));
+  }, [selectedLocalFiles, remoteDocs]);
 
   const openDetail = (c: LocalClientRecord) => {
     setSelected(c);
@@ -62,7 +263,7 @@ export function ClientsAndMapView({
     setEditShopName(c.shop_name);
     setEditPhone(c.phone);
     setEditAddress(c.address);
-    setSignedUrls({});
+    setMailNotice(null);
   };
 
   const handleSaveEdit = async () => {
@@ -100,25 +301,16 @@ export function ClientsAndMapView({
     setEditing(false);
   };
 
-  const fetchSignedUrl = async (fileId: string, storagePath?: string) => {
-    if (!supabase || !storagePath) return;
-    const { data } = await supabase.storage.from('pharma-docs').createSignedUrl(storagePath, 120);
-    if (data?.signedUrl) {
-      setSignedUrls((prev) => ({ ...prev, [fileId]: data.signedUrl }));
-    }
-  };
-
   return (
-    <div className="space-y-4">
-      {/* Search + Filter Bar */}
-      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-3">
-        <div className="relative flex-1 min-w-[180px]">
+    <div className="animate-fade-in space-y-4">
+      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
+        <div className="relative min-w-[180px] flex-1">
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search token, shop name, or phone..."
-            className="w-full rounded-xl border border-slate-300 py-2 pl-9 pr-3 text-xs"
+            placeholder="Search token, shop, city, state, or phone..."
+            className="w-full rounded-xl border border-slate-300 py-2 pl-9 pr-3 text-xs focus:border-brand-600 focus:outline-none"
           />
         </div>
         <input
@@ -131,7 +323,7 @@ export function ClientsAndMapView({
           <button
             type="button"
             onClick={() => setViewMode('list')}
-            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 ${
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 transition ${
               viewMode === 'list' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
             }`}
           >
@@ -140,7 +332,7 @@ export function ClientsAndMapView({
           <button
             type="button"
             onClick={() => setViewMode('map')}
-            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 ${
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 transition ${
               viewMode === 'map' ? 'bg-white text-brand-800 shadow-sm' : 'text-slate-600'
             }`}
           >
@@ -151,9 +343,7 @@ export function ClientsAndMapView({
 
       {viewMode === 'map' ? (
         <LeafletMap
-          center={
-            filtered[0] ? [filtered[0].lat, filtered[0].lng] : [26.8467, 80.9462]
-          }
+          center={filtered[0] ? [filtered[0].lat, filtered[0].lng] : [26.8467, 80.9462]}
           heightClass="h-[460px]"
           zoom={7}
           markers={filtered.map((c) => ({
@@ -161,7 +351,7 @@ export function ClientsAndMapView({
             lat: c.lat,
             lng: c.lng,
             title: `${c.token} — ${c.shop_name}`,
-            subtitle: `${c.district} | ${c.phone} | ${c.pipeline_stage}`
+            subtitle: `${c.district}, ${c.state || 'UP'} | ${c.phone} | ${c.pipeline_stage}`
           }))}
         />
       ) : (
@@ -171,7 +361,7 @@ export function ClientsAndMapView({
               key={c.id}
               type="button"
               onClick={() => openDetail(c)}
-              className="rounded-2xl border border-slate-200 bg-white p-4 text-left shadow-sm transition hover:border-brand-500"
+              className="animate-slide-up rounded-2xl border border-slate-200 bg-white p-4 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-brand-500 hover:shadow-md"
             >
               <div className="flex items-start justify-between gap-2">
                 <div>
@@ -182,11 +372,14 @@ export function ClientsAndMapView({
                   <p className="text-xs text-slate-600">
                     {c.owner_name} • {c.phone}
                   </p>
+                  <p className="text-[11px] text-slate-500">
+                    {c.district}{c.state ? `, ${c.state}` : ''}
+                  </p>
                 </div>
                 <StatusBadge status={c.sync_status} lang={lang} />
               </div>
-              <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500">
-                <span>Stage: {c.pipeline_stage}</span>
+              <div className="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2 text-[11px] text-slate-500">
+                <span className="font-semibold text-brand-800">{c.pipeline_stage}</span>
                 <span>{new Date(c.captured_at).toLocaleDateString('en-IN')}</span>
               </div>
             </button>
@@ -201,8 +394,14 @@ export function ClientsAndMapView({
 
       {/* Detail & Edit History Modal */}
       {selected && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-2 sm:items-center">
-          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl">
+        <div
+          className="animate-fade-in fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-2 backdrop-blur-[1px] sm:items-center"
+          onClick={() => setSelected(null)}
+        >
+          <div
+            className="animate-slide-up max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl bg-white p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-start justify-between gap-2 border-b pb-3">
               <div>
                 <div className="flex items-center gap-2">
@@ -222,7 +421,7 @@ export function ClientsAndMapView({
               <button
                 type="button"
                 onClick={() => setSelected(null)}
-                className="rounded-lg border px-2.5 py-1 text-xs font-semibold"
+                className="rounded-xl border px-3 py-1.5 text-xs font-semibold"
               >
                 Close
               </button>
@@ -233,33 +432,33 @@ export function ClientsAndMapView({
                 <input
                   value={editShopName}
                   onChange={(e) => setEditShopName(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-xs"
+                  className="w-full rounded-xl border px-3 py-2 text-xs"
                   placeholder="Shop Name"
                 />
                 <input
                   value={editPhone}
                   onChange={(e) => setEditPhone(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-xs"
+                  className="w-full rounded-xl border px-3 py-2 text-xs"
                   placeholder="Phone"
                 />
                 <textarea
                   value={editAddress}
                   onChange={(e) => setEditAddress(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-xs"
+                  className="w-full rounded-xl border px-3 py-2 text-xs"
                   rows={2}
                 />
                 <div className="flex gap-2">
                   <button
                     type="button"
                     onClick={handleSaveEdit}
-                    className="rounded-lg bg-brand-700 px-4 py-1.5 text-xs font-semibold text-white"
+                    className="rounded-xl bg-brand-700 px-4 py-1.5 text-xs font-semibold text-white"
                   >
                     Save & Log History
                   </button>
                   <button
                     type="button"
                     onClick={() => setEditing(false)}
-                    className="rounded-lg border px-3 py-1.5 text-xs"
+                    className="rounded-xl border px-3 py-1.5 text-xs"
                   >
                     Cancel
                   </button>
@@ -280,7 +479,10 @@ export function ClientsAndMapView({
                     <Edit3 className="h-3.5 w-3.5" /> Edit
                   </button>
                 </div>
-                <div><strong>Address:</strong> {selected.address}, {selected.district}</div>
+                <div>
+                  <strong>Location:</strong> {selected.address}, {selected.district},{' '}
+                  {selected.state || 'Uttar Pradesh'}, {selected.country || 'India'}
+                </div>
                 <div>
                   <strong>Form 20 / 21:</strong> {selected.form20_number} / {selected.form21_number}
                 </div>
@@ -314,11 +516,15 @@ export function ClientsAndMapView({
                           setMailNotice(err instanceof Error ? err.message : 'Email failed');
                         }
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-brand-50 px-3 py-1.5 text-xs font-semibold text-brand-800 hover:bg-brand-100"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-brand-50 px-3 py-1.5 text-xs font-semibold text-brand-800 hover:bg-brand-100"
                     >
                       <Mail className="h-3.5 w-3.5" /> Email Token Receipt to Client
                     </button>
-                    {mailNotice && <span className="ml-2 text-[11px] font-semibold text-emerald-700">{mailNotice}</span>}
+                    {mailNotice && (
+                      <span className="ml-2 text-[11px] font-semibold text-emerald-700">
+                        {mailNotice}
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
@@ -327,37 +533,19 @@ export function ClientsAndMapView({
             {/* Files & Photos */}
             <div className="mt-4 border-t pt-3">
               <h4 className="mb-2 text-xs font-bold uppercase text-slate-600">
-                Captured Documents & Photos
+                Captured Documents & Photos ({mergedDocs.length})
               </h4>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {selectedFiles.map((f) => {
-                  const isPhoto = f.mime_type.startsWith('image/');
-                  const localUrl = isPhoto ? URL.createObjectURL(f.blob) : null;
-                  return (
-                    <div key={f.id} className="rounded-xl border border-slate-200 p-2 text-xs">
-                      <div className="mb-1 flex items-center justify-between gap-1">
-                        <span className="font-semibold">{f.doc_type}</span>
-                        <StatusBadge status={f.sync_status} lang={lang} isPhoto={isPhoto} />
-                      </div>
-                      {localUrl && (
-                        <img
-                          src={signedUrls[f.id] || localUrl}
-                          alt={f.doc_type}
-                          className="h-28 w-full rounded-lg object-cover"
-                        />
-                      )}
-                      {f.storage_path && supabase && (
-                        <button
-                          type="button"
-                          onClick={() => fetchSignedUrl(f.id, f.storage_path)}
-                          className="mt-1 text-[11px] font-semibold text-brand-700"
-                        >
-                          Open Private Signed URL
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {mergedDocs.map((entry) => (
+                  <DocumentPreviewCard
+                    key={entry.id}
+                    localFile={entry.local}
+                    remoteDoc={entry.remote}
+                    lang={lang}
+                    userId={profile.id}
+                    onRetried={() => setRefreshTick((n) => n + 1)}
+                  />
+                ))}
               </div>
             </div>
 
@@ -371,7 +559,7 @@ export function ClientsAndMapView({
               ) : (
                 <div className="space-y-1.5">
                   {editHistory.map((h) => (
-                    <div key={h.id} className="rounded-lg bg-slate-50 p-2 text-xs">
+                    <div key={h.id} className="rounded-xl bg-slate-50 p-2.5 text-xs">
                       <div className="font-semibold">{h.change_summary}</div>
                       <div className="text-[11px] text-slate-500">
                         By {h.edited_by_name} on {new Date(h.edited_at).toLocaleString('en-IN')}

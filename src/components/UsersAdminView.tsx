@@ -163,7 +163,7 @@ export function UsersAdminView({ isOnline }: { isOnline: boolean }) {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="animate-fade-in space-y-4">
       {msg && (
         <p className="rounded-2xl bg-emerald-50 p-3 text-xs font-semibold text-emerald-800">{msg}</p>
       )}
