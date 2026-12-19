@@ -20,6 +20,12 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
     })
   : null;
 
+export function getSiteUrl(): string {
+  const configured = import.meta.env.VITE_PUBLIC_SITE_URL as string | undefined;
+  if (configured && configured.startsWith('http')) return configured.replace(/\/+$/, '');
+  return typeof window !== 'undefined' ? window.location.origin : 'https://pharma.hmorix.in';
+}
+
 /**
  * Deterministic auth email mapping for Phone + Password login without paid SMS OTP.
  */

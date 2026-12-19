@@ -50,10 +50,17 @@ Because building Vite/Android locally on Termux uses significant RAM, push to Gi
    git push -u origin main
    ```
 3. Go to [vercel.com](https://vercel.com) -> **Add New Project** -> Import your GitHub repo.
-4. Add Environment Variables in Vercel:
+4. Add Environment Variables in Vercel (for `https://pharma.hmorix.in`):
    - `VITE_SUPABASE_URL`
    - `VITE_SUPABASE_ANON_KEY`
-5. Click **Deploy**. Vercel builds `dist/` and hosts your HTTPS PWA automatically (HTTPS is required for GPS, Camera, and WebAuthn Fingerprint/Face Unlock!).
+   - `VITE_PUBLIC_SITE_URL` (`https://pharma.hmorix.in`)
+   - `SUPABASE_SERVICE_ROLE_KEY` (server-side `/api/admin-create-user` only)
+   - `GMAIL_USER` (`hmorix.in@gmail.com`)
+   - `GMAIL_APP_PASSWORD` (Google App Password for `nodemailer` SMTP on `/api/*`)
+5. **Supabase Custom SMTP (for Auth OTP / Magic Links)**:
+   - In Supabase Dashboard -> **Project Settings -> Authentication -> SMTP Settings**, enable Custom SMTP with `smtp.gmail.com`, port `465`, username `hmorix.in@gmail.com`, and your Google App Password.
+   - In **Authentication -> URL Configuration**, set **Site URL** to `https://pharma.hmorix.in` and add `https://pharma.hmorix.in/**` to Redirect URLs.
+6. Click **Deploy**. Vercel builds `dist/` + `/api/*` serverless functions and hosts your HTTPS PWA automatically (HTTPS is required for GPS, Camera, and WebAuthn Fingerprint/Face Unlock!).
 
 ---
 

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
+import { sendAgencyEmailApi } from '../lib/emailClient';
 import { supabase } from '../lib/supabase';
 import { PIPELINE_STAGES, type PipelineStage, type Profile } from '../types';
 import { t, type Lang } from '../i18n/translations';
@@ -18,6 +19,7 @@ interface PipelineClientRow {
   token: string;
   shop_name: string;
   district: string;
+  email?: string | null;
   pipeline_stage: PipelineStage;
   audit_checklist_state: Record<string, boolean>;
 }
@@ -56,7 +58,7 @@ export function DeveloperPipelineView({
     if (!supabase || !isOnline) return;
     const { data } = await supabase
       .from('clients')
-      .select('id, token, shop_name, district, pipeline_stage, audit_checklist_state')
+      .select('id, token, shop_name, district, email, pipeline_stage, audit_checklist_state')
       .order('created_at', { ascending: false });
     if (data) setClients(data as PipelineClientRow[]);
 
@@ -129,6 +131,17 @@ export function DeveloperPipelineView({
           setMustChangePin(true);
         }
         throw new Error(rpcErr.message);
+      }
+      if (selected.email) {
+        sendAgencyEmailApi({
+          to: selected.email,
+          template: 'stage_update',
+          data: {
+            shopName: selected.shop_name,
+            token: selected.token,
+            stage: targetStage
+          }
+        }).catch(() => {});
       }
       setPin('');
       setTargetStage(null);

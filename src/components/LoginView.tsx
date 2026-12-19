@@ -9,7 +9,7 @@ import {
   Smartphone,
   UserPlus
 } from 'lucide-react';
-import { supabase, phoneToAuthEmail } from '../lib/supabase';
+import { getSiteUrl, supabase, phoneToAuthEmail } from '../lib/supabase';
 import {
   authenticateWithBiometrics,
   checkBiometricSupport,
@@ -165,7 +165,7 @@ export function LoginView({
         email: authEmail,
         password,
         options: {
-          emailRedirectTo: window.location.origin,
+          emailRedirectTo: getSiteUrl(),
           data: {
             full_name: fullName.trim(),
             phone: cleanPhone || null
@@ -205,7 +205,7 @@ export function LoginView({
     try {
       const { error: otpErr } = await supabase.auth.signInWithOtp({
         email: email.trim(),
-        options: { emailRedirectTo: window.location.origin }
+        options: { emailRedirectTo: getSiteUrl() }
       });
       if (otpErr) throw otpErr;
       setOtpSent(true);

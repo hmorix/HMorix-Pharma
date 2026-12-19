@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { Edit3, History, List, Map as MapIcon, Search } from 'lucide-react';
+import { Edit3, History, List, Mail, Map as MapIcon, Search } from 'lucide-react';
 import { db } from '../lib/db';
+import { sendAgencyEmailApi } from '../lib/emailClient';
 import { enqueueClientForSync, enqueueEditHistoryForSync } from '../lib/syncEngine';
 import { supabase } from '../lib/supabase';
 import { LeafletMap } from './LeafletMap';
@@ -25,6 +26,7 @@ export function ClientsAndMapView({
   const [editPhone, setEditPhone] = useState('');
   const [editAddress, setEditAddress] = useState('');
   const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
+  const [mailNotice, setMailNotice] = useState<string | null>(null);
 
   const clients = useLiveQuery(() => db.clients.orderBy('captured_at').reverse().toArray(), []) || [];
   const selectedFiles =
@@ -289,6 +291,34 @@ export function ClientsAndMapView({
                 {selected.agreement_pdf_sha256 && (
                   <div className="break-all font-mono text-[11px] text-slate-500">
                     PDF SHA-256: {selected.agreement_pdf_sha256}
+                  </div>
+                )}
+                {selected.email && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setMailNotice(null);
+                        try {
+                          await sendAgencyEmailApi({
+                            to: selected.email!,
+                            template: 'onboarding_receipt',
+                            data: {
+                              shopName: selected.shop_name,
+                              token: selected.token,
+                              sha256: selected.agreement_pdf_sha256 || 'Pending'
+                            }
+                          });
+                          setMailNotice(`Receipt emailed to ${selected.email}`);
+                        } catch (err) {
+                          setMailNotice(err instanceof Error ? err.message : 'Email failed');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-brand-50 px-3 py-1.5 text-xs font-semibold text-brand-800 hover:bg-brand-100"
+                    >
+                      <Mail className="h-3.5 w-3.5" /> Email Token Receipt to Client
+                    </button>
+                    {mailNotice && <span className="ml-2 text-[11px] font-semibold text-emerald-700">{mailNotice}</span>}
                   </div>
                 )}
               </div>
