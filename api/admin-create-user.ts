@@ -2,33 +2,27 @@ import {
   escapeHtml,
   getSiteOrigin,
   getSupabaseAdmin,
+  parseRequestBody,
   sendGmailMessage,
-  verifyCallerFromRequest
-} from './_lib/authAndMailer';
+  sendJson,
+  verifyCallerFromRequest,
+  type VercelLikeReq,
+  type VercelLikeRes
+} from './_lib/authAndMailer.js';
 
-interface ApiReq {
-  method?: string;
-  headers: { authorization?: string };
-  body?: Record<string, unknown>;
-}
-interface ApiRes {
-  status: (code: number) => ApiRes;
-  json: (payload: unknown) => void;
-}
-
-export default async function handler(req: ApiReq, res: ApiRes) {
+export default async function handler(req: VercelLikeReq, res: VercelLikeRes) {
   if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
+    return sendJson(res, 405, { error: 'Method not allowed' });
   }
 
   try {
     const supabaseAdmin = getSupabaseAdmin();
     const caller = await verifyCallerFromRequest(req.headers.authorization, supabaseAdmin);
     if (caller.role !== 'super_admin') {
-      return res.status(403).json({ error: 'Only Super Admin can create users' });
+      return sendJson(res, 403, { error: 'Only Super Admin can create users' });
     }
 
-    const body = req.body || {};
+    const body = await parseRequestBody(req);
     const fullName = String(body.full_name || '').trim();
     const rawEmail = String(body.email || '').trim().toLowerCase();
     const rawPhone = String(body.phone || '').replace(/\D/g, '').slice(-10);
@@ -39,18 +33,18 @@ export default async function handler(req: ApiReq, res: ApiRes) {
     const sendWelcomeEmail = Boolean(body.send_welcome_email);
 
     if (fullName.length < 2) {
-      return res.status(400).json({ error: 'Full name is required' });
+      return sendJson(res, 400, { error: 'Full name is required' });
     }
     if (!['super_admin', 'field_agent', 'developer', 'client'].includes(role)) {
-      return res.status(400).json({ error: 'Invalid role' });
+      return sendJson(res, 400, { error: 'Invalid role' });
     }
     if (password.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+      return sendJson(res, 400, { error: 'Password must be at least 8 characters' });
     }
 
     const authEmail = rawEmail || (rawPhone.length === 10 ? `ph_${rawPhone}@phone.hmorix.in` : '');
     if (!authEmail) {
-      return res.status(400).json({ error: 'Provide either a valid Email or 10-digit Mobile' });
+      return sendJson(res, 400, { error: 'Provide either a valid Email or 10-digit Mobile' });
     }
 
     const { data: created, error: createErr } = await supabaseAdmin.auth.admin.createUser({
@@ -64,7 +58,7 @@ export default async function handler(req: ApiReq, res: ApiRes) {
     });
 
     if (createErr || !created.user) {
-      return res.status(400).json({ error: createErr?.message || 'Failed to create auth user' });
+      return sendJson(res, 400, { error: createErr?.message || 'Failed to create auth user' });
     }
 
     const newUserId = created.user.id;
@@ -122,7 +116,7 @@ export default async function handler(req: ApiReq, res: ApiRes) {
       }
     }
 
-    return res.status(200).json({
+    return sendJson(res, 200, {
       ok: true,
       user: {
         id: newUserId,
@@ -135,6 +129,6 @@ export default async function handler(req: ApiReq, res: ApiRes) {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Internal server error';
-    return res.status(500).json({ error: msg });
+    return sendJson(res, 500, { error: msg });
   }
 }

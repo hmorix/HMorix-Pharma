@@ -2,25 +2,19 @@ import {
   escapeHtml,
   getSiteOrigin,
   getSupabaseAdmin,
+  parseRequestBody,
   sendGmailMessage,
-  verifyCallerFromRequest
-} from './_lib/authAndMailer';
-
-interface ApiReq {
-  method?: string;
-  headers: { authorization?: string };
-  body?: Record<string, unknown>;
-}
-interface ApiRes {
-  status: (code: number) => ApiRes;
-  json: (payload: unknown) => void;
-}
+  sendJson,
+  verifyCallerFromRequest,
+  type VercelLikeReq,
+  type VercelLikeRes
+} from './_lib/authAndMailer.js';
 
 type EmailTemplate = 'onboarding_receipt' | 'stage_update' | 'ticket_update' | 'custom';
 
-export default async function handler(req: ApiReq, res: ApiRes) {
+export default async function handler(req: VercelLikeReq, res: VercelLikeRes) {
   if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
+    return sendJson(res, 405, { error: 'Method not allowed' });
   }
 
   try {
@@ -28,16 +22,16 @@ export default async function handler(req: ApiReq, res: ApiRes) {
     const caller = await verifyCallerFromRequest(req.headers.authorization, supabaseAdmin);
 
     if (!['super_admin', 'field_agent', 'developer'].includes(caller.role)) {
-      return res.status(403).json({ error: 'Only authorized staff can send emails' });
+      return sendJson(res, 403, { error: 'Only authorized staff can send emails' });
     }
 
-    const body = req.body || {};
+    const body = await parseRequestBody(req);
     const to = String(body.to || '').trim();
     const template = String(body.template || 'custom') as EmailTemplate;
     const data = (body.data || {}) as Record<string, string>;
 
     if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
-      return res.status(400).json({ error: 'Valid recipient email is required' });
+      return sendJson(res, 400, { error: 'Valid recipient email is required' });
     }
 
     const siteUrl = getSiteOrigin();
@@ -92,12 +86,12 @@ export default async function handler(req: ApiReq, res: ApiRes) {
       `;
     } else {
       if (caller.role !== 'super_admin') {
-        return res.status(403).json({ error: 'Custom emails are restricted to Super Admin' });
+        return sendJson(res, 403, { error: 'Custom emails are restricted to Super Admin' });
       }
       const customSubject = String(body.subject || '').trim();
       const customMessage = String(body.message || '').trim();
       if (!customSubject || !customMessage) {
-        return res.status(400).json({ error: 'Subject and message are required' });
+        return sendJson(res, 400, { error: 'Subject and message are required' });
       }
       subject = customSubject;
       text = `${customMessage}\n\n— HMorix Pharma (${siteUrl})`;
@@ -112,9 +106,9 @@ export default async function handler(req: ApiReq, res: ApiRes) {
     }
 
     const result = await sendGmailMessage({ to, subject, html, text });
-    return res.status(200).json({ ok: true, messageId: result.messageId });
+    return sendJson(res, 200, { ok: true, messageId: result.messageId });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to send email';
-    return res.status(500).json({ error: msg });
+    return sendJson(res, 500, { error: msg });
   }
 }

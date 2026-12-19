@@ -95,3 +95,56 @@ export async function sendGmailMessage(params: {
 
   return { messageId: info.messageId };
 }
+
+export interface VercelLikeReq {
+  method?: string;
+  headers: { authorization?: string };
+  body?: unknown;
+  on?: (event: string, cb: (chunk: Buffer) => void) => void;
+}
+
+export interface VercelLikeRes {
+  statusCode: number;
+  setHeader: (name: string, value: string) => void;
+  end: (chunk?: string) => void;
+  status?: (code: number) => VercelLikeRes;
+  json?: (payload: unknown) => void;
+}
+
+export function sendJson(res: VercelLikeRes, code: number, payload: unknown): void {
+  if (typeof res.status === 'function' && typeof res.json === 'function') {
+    res.status(code).json(payload);
+    return;
+  }
+  res.statusCode = code;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(payload));
+}
+
+export async function parseRequestBody(req: VercelLikeReq): Promise<Record<string, unknown>> {
+  if (req.body && typeof req.body === 'object') {
+    return req.body as Record<string, unknown>;
+  }
+  if (typeof req.body === 'string') {
+    try {
+      return JSON.parse(req.body) as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+  if (typeof req.on === 'function') {
+    const raw = await new Promise<string>((resolve) => {
+      const chunks: Buffer[] = [];
+      req.on!('data', (c: Buffer) => chunks.push(c));
+      req.on!('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    });
+    if (raw) {
+      try {
+        return JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        return {};
+      }
+    }
+  }
+  return {};
+}
